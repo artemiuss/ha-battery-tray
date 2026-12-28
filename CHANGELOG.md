@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.3.0
+
+- Configure the server, dashboard, entities and sign-in shortcut from Windows.
+- Test the connection and list entities without saving.
+- Protect new profiles with Windows DPAPI and require token entry when switching servers.
+- Keep existing file-based setups working and test both configuration paths in Windows CI.
+
+[Compare with v0.2.0](https://github.com/artemiuss/ha-battery-tray/compare/v0.2.0...v0.3.0)
+
 ## v0.2.0
 
 - Build the Windows executable on Windows Server 2022 and check its version against the tag.

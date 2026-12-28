@@ -14,7 +14,6 @@ try {
     $assembly = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes($exe))
     $type = $assembly.GetType('TrayApp', $true)
     $static = [Reflection.BindingFlags]'Static,NonPublic'
-    $instance = [Reflection.BindingFlags]'Instance,NonPublic'
     $tip = $type.GetMethod('FormatTip', $static)
     $now = [DateTime]::SpecifyKind([DateTime]'2026-01-15 16:00:00', 'Local').ToUniversalTime()
     $cases = @(
@@ -41,31 +40,47 @@ try {
             ($fields[1] -ne '33' -or -not $value.Contains('left'))) $case[0]
     }
 
-    # Skip the constructor so this test cannot start polling or open a token prompt.
-    $obj = [Runtime.Serialization.FormatterServices]::GetUninitializedObject($type)
-    $configure = $type.GetMethod('Configure', $instance)
+    $profile = $assembly.GetType('Profile', $true)
+    $configure = $profile.GetMethod('Legacy')
     $settings = Join-Path $work 'settings.ini'
     Copy-Item (Join-Path $root 'settings.example.ini') $settings
-    $configure.Invoke($obj, [object[]]@([string]$work))
-    $field = $type.GetField('TemplateJson', $instance)
-    $query = ($field.GetValue($obj) | ConvertFrom-Json).template
+    $config = $configure.Invoke($null, [object[]]@([string]$work))
+    $query = ($config.Query() | ConvertFrom-Json).template
     Assert-TrayResult ($query.Split('|').Length -eq 6 -and $query.Contains('sensor.inverter_battery_runtime')) 'example settings'
     $custom = Join-Path $work "custom"
     New-Item -ItemType Directory -Path $custom | Out-Null
     [IO.File]::WriteAllLines((Join-Path $custom "settings.ini"), [string[]]@('soc=sensor.example', 'runtime=', 'power=', 'dashboard=/power/overview'))
-    $configure.Invoke($obj, [object[]]@([string]$custom))
-    $query = ($field.GetValue($obj) | ConvertFrom-Json).template
+    $config = $configure.Invoke($null, [object[]]@([string]$custom))
+    $query = ($config.Query() | ConvertFrom-Json).template
     Assert-TrayResult ($query.Contains('sensor.example') -and $query.Split('|')[2] -eq '' -and
-        $type.GetField('DashboardPath', $instance).GetValue($obj) -eq '/power/overview') 'custom settings'
+        $config.Dashboard -eq '/power/overview') 'custom settings'
     foreach ($line in @('soc=', 'grid=bad id', 'wrong=value', 'dashboard=https://example.invalid')) {
         $invalid = Join-Path $work ([guid]::NewGuid().ToString())
         New-Item -ItemType Directory -Path $invalid | Out-Null
         [IO.File]::WriteAllText((Join-Path $invalid "settings.ini"), $line)
         $failed = $false
-        try { $configure.Invoke($obj, [object[]]@([string]$invalid)) }
+        try { $configure.Invoke($null, [object[]]@([string]$invalid)) }
         catch { $failed = $_.Exception.GetBaseException() -is [FormatException] }
         Assert-TrayResult $failed "reject $line"
     }
+
+    $config.Token = 'fake.demo.test'
+    $config.Server = 'https://example.org'
+    $config.Save($work)
+    $loaded = $profile::Load($root, $work)
+    Assert-TrayResult ($loaded.Token -eq $config.Token -and $loaded.Query() -eq $config.Query() -and
+        $loaded.Dashboard -eq $config.Dashboard -and $loaded.Server -eq $config.Server) 'protected profile round trip'
+    Assert-TrayResult (-not [IO.File]::ReadAllText((Join-Path $work 'profile.dat')).Contains($config.Token)) 'no plain token'
+    Assert-TrayResult ($profile::ResolveToken('https://example.org/', '', $loaded) -eq $config.Token) 'reuse for same server'
+    foreach ($server in @('http://example.org','https://elsewhere.invalid','https://example.org:123','https://example.org/other','https://user@example.org')) {
+        $failed = $false
+        try { $profile::ResolveToken($server, '', $loaded) }
+        catch { $failed = $_.Exception.GetBaseException() -is [FormatException] }
+        Assert-TrayResult $failed "do not send token to $server"
+    }
+    $config.Token = 'new.value'
+    $config.Save($work)
+    Assert-TrayResult ($profile::Load($custom, $work).Token -eq 'new.value') 'replace saved profile'
 
     Add-Type -AssemblyName System.Drawing
     foreach ($size in @(16, 24, 32, 48)) {
@@ -77,6 +92,12 @@ try {
                 $image.Height -eq $size) "render at $size px"
         } finally { $image.Dispose() }
     }
+    $form = Join-Path $work 'settings.png'
+    $process = Start-Process $exe -ArgumentList "--settings-preview `"$form`"" -PassThru -Wait
+    $image = [Drawing.Image]::FromFile($form)
+    try {
+        Assert-TrayResult ($process.ExitCode -eq 0 -and $image.Width -gt 500 -and $image.Height -gt 450) 'settings form'
+    } finally { $image.Dispose() }
     $preview = Join-Path $work 'preview.png'
     $process = Start-Process $exe -ArgumentList "--preview `"$preview`"" -PassThru -Wait
     Assert-TrayResult ($process.ExitCode -eq 0 -and (Get-Item $preview).Length -gt 0) 'preview'

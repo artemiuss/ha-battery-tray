@@ -3,14 +3,11 @@
 // Foreground: battery SOC %. Hover for details, left-click opens the Electricity dashboard.
 //
 // Build:  build.cmd   (uses the .NET Framework 4 compiler that ships with Windows)
-// Token:  asked for on first start (or right-click -> Set token), stored outside this folder in
-//         %LOCALAPPDATA%\BatteryTray\token.dat, encrypted with Windows DPAPI for the current user.
-// URL:    optional url.txt next to the exe, default http://homeassistant:8123
+// Setup: right-click -> Settings. See README for legacy configuration.
 // Test:   BatteryTray.exe --render on 69 out.png [size]   (draws the icon to a PNG and exits)
 
 using System;
 using System.Diagnostics;
-using System.Text.RegularExpressions;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
@@ -19,15 +16,14 @@ using System.IO;
 using System.Net.Http;
 using System.Reflection;
 using System.Runtime.InteropServices;
-using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 
 [assembly: AssemblyTitle("Inverter Battery Tray")]
 [assembly: AssemblyProduct("Inverter Battery Tray")]
-[assembly: AssemblyVersion("0.2.0.0")]
-[assembly: AssemblyFileVersion("0.2.0.0")]
+[assembly: AssemblyVersion("0.3.0.0")]
+[assembly: AssemblyFileVersion("0.3.0.0")]
 
 static class Native
 {
@@ -100,49 +96,12 @@ static class IconPainter
 
 class TrayApp : ApplicationContext
 {
-    string DashboardPath = "/";
     const int PollMs = 10000;
-    string TemplateJson;
-
-    void Configure(string dir)
-    {
-        string[] keys = { "grid", "soc", "runtime", "charge", "power", "status" };
-        string[] ids = { "binary_sensor.inverter_grid", "sensor.inverter_battery",
-            "sensor.inverter_battery_runtime", "sensor.inverter_battery_time_to_full",
-            "sensor.inverter_battery_power", "sensor.last_grid_outage" };
-        string path = Path.Combine(dir, "settings.ini");
-        if (File.Exists(path))
-        {
-            foreach (string row in File.ReadAllLines(path))
-            {
-                string line = row.Trim();
-                if (line.Length == 0 || line.StartsWith("#")) continue;
-                int sep = line.IndexOf('=');
-                if (sep <= 0) throw new FormatException("Expected key=value in settings.ini");
-                string key = line.Substring(0, sep).Trim();
-                string value = line.Substring(sep + 1).Trim();
-                if (key == "dashboard" && Regex.IsMatch(value, @"^/[a-zA-Z0-9/_-]*$"))
-                {
-                    DashboardPath = value;
-                    continue;
-                }
-                int i = Array.IndexOf(keys, key);
-                if (i < 0 || !(i >= 2 && value == "") &&
-                    !Regex.IsMatch(value, @"^[a-z][a-z0-9_]*\.[a-z0-9_]+$"))
-                    throw new FormatException("Invalid setting: " + key);
-                ids[i] = value;
-            }
-        }
-        string[] parts = Array.ConvertAll(ids, id => id == "" ? "" : "{{ states('" + id + "') }}");
-        TemplateJson = "{\"template\": \"" + string.Join("|", parts) + "\"}";
-    }
-
+    Profile profile;
+    HttpClient http;
+    SettingsForm settings;
     readonly NotifyIcon tray = new NotifyIcon();
     readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
-    readonly HttpClient http;
-    readonly string baseUrl;
-    string token;
-
     Icon currentIcon;
     IntPtr currentHandle = IntPtr.Zero;
     string currentKey = "";
@@ -151,128 +110,85 @@ class TrayApp : ApplicationContext
 
     public TrayApp(string appDir)
     {
-        baseUrl = ReadUrl(appDir);
-        Uri server;
-        if (!Uri.TryCreate(baseUrl, UriKind.Absolute, out server) ||
-            (server.Scheme != "http" && server.Scheme != "https") ||
-            server.UserInfo != "" || server.Query != "" || server.Fragment != "")
-            throw new FormatException("Invalid server in url.txt");
-        Configure(appDir);
-        token = ReadToken();
-
+        try { profile = Profile.Load(appDir, Profile.Folder); }
+        catch (Exception)
+        {
+            MessageBox.Show("Could not read your settings. Check the files or enter a new profile.", "BatteryTray");
+            profile = new Profile();
+        }
         var menu = new ContextMenuStrip();
         var open = new ToolStripMenuItem("Open Electricity dashboard", null, delegate { OpenDashboard(); });
         open.Font = new Font(open.Font, FontStyle.Bold);
         menu.Items.Add(open);
         menu.Items.Add(new ToolStripMenuItem("Refresh now", null, delegate { Poll(); }));
-        menu.Items.Add(new ToolStripMenuItem("Set Home Assistant token...", null, delegate { AskAndSaveToken(); }));
+        menu.Items.Add(new ToolStripMenuItem("Settings...", null, delegate { EditSettings(); }));
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(new ToolStripMenuItem("Exit", null, delegate { Quit(); }));
         tray.ContextMenuStrip = menu;
         tray.MouseClick += delegate(object s, MouseEventArgs e) { if (e.Button == MouseButtons.Left) OpenDashboard(); };
 
-        var handler = new HttpClientHandler();
-        handler.AllowAutoRedirect = false;
-        handler.UseProxy = false; // Home Assistant is on the LAN
-        http = new HttpClient(handler);
-        http.Timeout = TimeSpan.FromSeconds(8);
-        UseToken(token);
-
-        Show(IconPainter.Grey, "?", token == null ? "No Home Assistant token\nRight-click -> Set token" : "Connecting to Home Assistant...");
         tray.Visible = true;
-
         timer.Interval = PollMs;
         timer.Tick += delegate { Poll(); };
         timer.Start();
-        if (token == null) AskAndSaveToken(); else Poll();
+        Connect(profile);
+        if (http == null) SynchronizationContext.Current.Post(delegate { EditSettings(); }, null);
     }
 
-    void UseToken(string t)
+    void Connect(Profile next)
     {
-        token = t;
-        http.DefaultRequestHeaders.Authorization = t == null ? null
-            : new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", t);
-    }
-
-    void AskAndSaveToken()
-    {
-        string t = TokenDialog.Ask(baseUrl);
-        if (string.IsNullOrEmpty(t)) return;
-        try
-        {
-            byte[] enc = ProtectedData.Protect(Encoding.UTF8.GetBytes(t), null, DataProtectionScope.CurrentUser);
-            Directory.CreateDirectory(Path.GetDirectoryName(TokenFile));
-            File.WriteAllBytes(TokenFile, enc);
-        }
-        catch (Exception ex)
-        {
-            MessageBox.Show("Could not save the token: " + ex.Message, "Inverter Battery Tray");
-            return;
-        }
-        UseToken(t);
+        HttpClient previous = http;
+        profile = next;
+        http = next.Token.Length == 0 ? null : next.Client();
+        if (previous != null) previous.Dispose();
+        busy = false;
         failures = 0;
+        Show(IconPainter.Grey, "?", http == null ? "Right-click -> Settings to connect" : "Connecting to Home Assistant...");
         Poll();
     }
 
-    static string ReadUrl(string dir)
+    void EditSettings()
     {
-        string f = Path.Combine(dir, "url.txt");
-        if (File.Exists(f))
+        if (settings != null) { settings.Activate(); return; }
+        using (settings = new SettingsForm(profile, false))
         {
-            string u = File.ReadAllText(f).Trim().TrimEnd('/');
-            if (u.Length > 0) return u;
+            if (settings.ShowDialog() == DialogResult.OK) Connect(settings.Result);
         }
-        return "http://homeassistant:8123";
-    }
-
-    // Kept out of the app folder (which may be synced to the cloud) on purpose.
-    static string TokenFile
-    {
-        get
-        {
-            return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                                "BatteryTray", "token.dat");
-        }
-    }
-
-    static string ReadToken()
-    {
-        try
-        {
-            byte[] enc = File.ReadAllBytes(TokenFile);
-            byte[] raw = ProtectedData.Unprotect(enc, null, DataProtectionScope.CurrentUser);
-            return Encoding.UTF8.GetString(raw).Trim();
-        }
-        catch { return null; }
+        settings = null;
     }
 
     async void Poll()
     {
-        if (busy || token == null) return;
+        if (busy || http == null) return;
         busy = true;
+        HttpClient client = http;
         try
         {
-            var body = new StringContent(TemplateJson, Encoding.UTF8, "application/json");
-            HttpResponseMessage resp = await http.PostAsync(baseUrl + "/api/template", body);
-            string text = await resp.Content.ReadAsStringAsync();
-            if (resp.StatusCode == System.Net.HttpStatusCode.Unauthorized)
+            using (var body = new StringContent(profile.Query(), Encoding.UTF8, "application/json"))
+            using (var resp = await client.PostAsync(profile.Server + "/api/template", body))
             {
+                string text = await resp.Content.ReadAsStringAsync();
+                if (client != http) return;
+                if (resp.StatusCode == System.Net.HttpStatusCode.Unauthorized)
+                {
+                    failures = 0;
+                    Show(IconPainter.Grey, "?", "Home Assistant rejected the token\nRight-click -> Settings");
+                    return;
+                }
+                resp.EnsureSuccessStatusCode();
                 failures = 0;
-                Show(IconPainter.Grey, "?", "Home Assistant rejected the token\nRight-click -> Set token");
-                return;
+                Apply(text);
             }
-            if (!resp.IsSuccessStatusCode) throw new Exception("HTTP " + (int)resp.StatusCode);
-            failures = 0;
-            Apply(text);
         }
         catch (Exception)
         {
+            if (client != http) return;
             // One missed poll is tolerated; after two, never keep showing a stale colour.
             failures++;
             if (failures >= 2)
                 Show(IconPainter.Grey, "?", "Home Assistant unreachable\nsince " + DateTime.Now.AddMilliseconds(-PollMs).ToString("HH:mm"));
         }
-        finally { busy = false; }
+        finally { if (client == http) busy = false; }
     }
 
     static double? Num(string s)
@@ -401,92 +317,18 @@ class TrayApp : ApplicationContext
 
     void OpenDashboard()
     {
-        try { Process.Start(baseUrl + DashboardPath); } catch { }
+        try { Process.Start(profile.Server + profile.Dashboard); } catch { }
     }
 
     void Quit()
     {
+        if (settings != null) settings.Close();
         timer.Stop();
+        if (http != null) http.Dispose();
+        http = null;
         tray.Visible = false;
         tray.Dispose();
         ExitThread();
-    }
-}
-
-static class TokenDialog
-{
-    public static string Ask(string baseUrl)
-    {
-        using (var f = new Form())
-        {
-            float k;
-            using (Graphics g = f.CreateGraphics()) k = g.DpiX / 96f;
-            int w = (int)(460 * k);
-
-            f.Text = "Inverter Battery Tray - Home Assistant token";
-            f.Font = SystemFonts.MessageBoxFont;
-            f.FormBorderStyle = FormBorderStyle.FixedDialog;
-            f.MaximizeBox = false;
-            f.MinimizeBox = false;
-            f.StartPosition = FormStartPosition.CenterScreen;
-            f.TopMost = true;
-            f.AutoSize = true;
-            f.AutoSizeMode = AutoSizeMode.GrowAndShrink;
-            f.Padding = new Padding((int)(12 * k));
-
-            var panel = new FlowLayoutPanel();
-            panel.FlowDirection = FlowDirection.TopDown;
-            panel.WrapContents = false;
-            panel.AutoSize = true;
-            panel.Dock = DockStyle.Fill;
-
-            var info = new Label();
-            info.AutoSize = true;
-            info.MaximumSize = new Size(w, 0);
-            info.Text = "Paste a Home Assistant long-lived access token.\n\n" +
-                        "To create one: Home Assistant > your profile (bottom-left) > Security tab > " +
-                        "Long-lived access tokens > Create token, name it e.g. \"Windows tray\", copy it.\n\n" +
-                        "It is stored only on this PC, encrypted for your Windows account.";
-            var link = new LinkLabel();
-            link.AutoSize = true;
-            link.Text = "Open " + baseUrl + "/profile/security";
-            link.LinkClicked += delegate { try { Process.Start(baseUrl + "/profile/security"); } catch { } };
-            link.Margin = new Padding(0, (int)(6 * k), 0, (int)(6 * k));
-
-            var box = new TextBox();
-            box.Width = w;
-            box.UseSystemPasswordChar = true;
-
-            var buttons = new FlowLayoutPanel();
-            buttons.FlowDirection = FlowDirection.RightToLeft;
-            buttons.AutoSize = true;
-            buttons.Width = w;
-            buttons.Margin = new Padding(0, (int)(10 * k), 0, 0);
-            var cancel = new Button();
-            cancel.Text = "Cancel";
-            cancel.DialogResult = DialogResult.Cancel;
-            cancel.AutoSize = true;
-            var ok = new Button();
-            ok.Text = "Save";
-            ok.DialogResult = DialogResult.OK;
-            ok.AutoSize = true;
-            buttons.Controls.Add(cancel);
-            buttons.Controls.Add(ok);
-
-            panel.Controls.Add(info);
-            panel.Controls.Add(link);
-            panel.Controls.Add(box);
-            panel.Controls.Add(buttons);
-            f.Controls.Add(panel);
-            f.AcceptButton = ok;
-            f.CancelButton = cancel;
-            f.Shown += delegate { f.Activate(); box.Focus(); };
-
-            if (f.ShowDialog() != DialogResult.OK) return null;
-            string t = box.Text.Trim();
-            if (t.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase)) t = t.Substring(7).Trim();
-            return t.Length > 0 ? t : null;
-        }
     }
 }
 
@@ -509,6 +351,28 @@ static class Program
         if (args.Length == 2 && args[0] == "--preview")
         {
             TrayApp.Preview(args[1]);
+            return 0;
+        }
+
+        if (args.Length == 2 && args[0] == "--settings-preview")
+        {
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+            var demo = new Profile { Server = "https://home.example.org", Dashboard = "/energy" };
+            using (var form = new SettingsForm(demo, true))
+            {
+                form.ShowInTaskbar = false;
+                form.Opacity = 0;
+                form.Show();
+                form.ActiveControl = null;
+                Application.DoEvents();
+                Control panel = form.Controls[0];
+                using (var bmp = new Bitmap(panel.Width, panel.Height))
+                {
+                    panel.DrawToBitmap(bmp, panel.ClientRectangle);
+                    bmp.Save(args[1], ImageFormat.Png);
+                }
+            }
             return 0;
         }
 

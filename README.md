@@ -12,10 +12,14 @@ See the state of your home battery while working on Windows. The number is the c
 ## Quick start
 
 1. Download **BatteryTray.exe** from the release. Check its SHA-256 against the release checksum. This is an unsigned Windows build for .NET Framework 4.8.
-2. Use a folder you control. Create **url.txt** next to the executable with your Home Assistant base URL. Prefer HTTPS. The local default is `http://homeassistant:8123`. Plain HTTP sends credentials over the network without encryption.
-3. Copy [settings.example.ini](settings.example.ini) to **settings.ini**. Set `grid` to an entity reporting on or off and `soc` to a numeric charge percentage. Set `dashboard` to a path beginning with a slash. Restart the application after edits.
-4. Start BatteryTray and enter a Home Assistant long-lived access token from your profile. Use a dedicated account with only the access required. The token is stored under your Windows profile in `%LOCALAPPDATA%\BatteryTray\token.dat` using DPAPI. Keep the URL and settings files private and writable only by trusted users.
-5. Click the icon to open your dashboard. Right-click to refresh, replace the token or exit. To start on login, put a shortcut in `shell:startup`.
+2. Place the app in a folder only trusted users can write to. Start it and enter your Home Assistant URL. Prefer HTTPS. Plain HTTP exposes credentials on the network.
+3. Select **Create a token** and create a long-lived access token in a dedicated Home Assistant profile with the minimum access required. Paste it in the settings window.
+4. Select **Test connection** to load the entity lists. Pick a grid entity reporting on/off and a numeric battery percentage. You can also type IDs directly. Leave optional fields blank if you lack a sensor.
+5. Enter the dashboard path (for example '/energy'), optionally enable sign-in startup, then click **Save settings**. Left-click the tray icon to visit the dashboard. Right-click → **Settings** to make changes without restarting.
+
+![Windows settings window with example entities](docs/settings.png)
+
+The connection test reads entity IDs from Home Assistant. Verify the units and readings yourself. Leave the token field blank to reuse a saved token for the same server. Changing the server requires a new token entry. The app stores the profile under your Windows account in **%LOCALAPPDATA%\BatteryTray\profile.dat** using DPAPI.
 
 ## Optional values
 
@@ -35,22 +39,23 @@ Run these commands in a Windows command prompt in the source folder.
 ```bat
 build.cmd
 BatteryTray.exe --preview preview.png
+BatteryTray.exe --settings-preview settings.png
 BatteryTray.exe --render off 72 outage.png 32
 ```
 
 The preview uses the application's icon painter and tooltip formatter with synthetic readings. It also checks the rollover to tomorrow. It is a rendered preview, not a capture of a personal desktop.
 
-To uninstall, exit the app, remove the shortcut and program folder, revoke its token and remove the local token file.
+To uninstall, exit the app, remove the shortcut and program folder, revoke its token and remove the local BatteryTray profile folder.
 
 ## Upgrade and rollback
 
-The executable reports 0.2.0.0. Configuration keys, token storage and polling behavior are unchanged.
+Until you save in the new window, v0.3 reads the original **settings.ini**, **url.txt** and encrypted **token.dat**. Saving creates a separate profile that takes precedence on subsequent starts. Older versions only read the original files. Keep them private. Revoke old tokens if you retire that configuration.
 
 Exit BatteryTray. Keep a copy of the old executable and leave `settings.ini` and `url.txt` in place. Compare `Get-FileHash .\BatteryTray.exe -Algorithm SHA256` with the matching line of `SHA256SUMS.txt`. Replace only the executable and reopen the application. Check the grid indicator and tooltip. To revert, exit the app and restore your saved executable.
 
 ## Verification
 
-CI checks settings parsing, tooltip day changes, invalid readings, DPI-sized icons and preview rendering. See [local test instructions](CONTRIBUTING.md) and [private security reporting](SECURITY.md).
+CI checks encrypted profile replacement, server changes, settings window rendering, settings parsing, tooltip day changes, invalid readings, DPI-sized icons and preview rendering. See [local test instructions](CONTRIBUTING.md) and [private security reporting](SECURITY.md).
 
 ## Home Assistant Power
 
