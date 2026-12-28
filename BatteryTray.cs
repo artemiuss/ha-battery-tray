@@ -26,8 +26,8 @@ using System.Windows.Forms;
 
 [assembly: AssemblyTitle("Inverter Battery Tray")]
 [assembly: AssemblyProduct("Inverter Battery Tray")]
-[assembly: AssemblyVersion("0.1.0.0")]
-[assembly: AssemblyFileVersion("0.1.0.0")]
+[assembly: AssemblyVersion("0.2.0.0")]
+[assembly: AssemblyFileVersion("0.2.0.0")]
 
 static class Native
 {
