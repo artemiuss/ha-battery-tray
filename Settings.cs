@@ -59,6 +59,18 @@ sealed class Profile
         return "{\"template\":\"" + string.Join("|", parts) + "\"}";
     }
 
+    public static void CheckReadings(string response)
+    {
+        string[] parts = response.Trim().Split('|');
+        double charge;
+        if (parts.Length < 2 || (parts[0] != "on" && parts[0] != "off"))
+            throw new FormatException("Grid availability needs an on/off reading.");
+        if (!Double.TryParse(parts[1], System.Globalization.NumberStyles.Float,
+            System.Globalization.CultureInfo.InvariantCulture, out charge) ||
+            Double.IsNaN(charge) || charge < 0 || charge > 100)
+            throw new FormatException("Battery charge needs a reading between 0 and 100.");
+    }
+
     public HttpClient Client()
     {
         var client = new HttpClient(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false });
@@ -273,7 +285,7 @@ sealed class SettingsForm : Form
         save.BackColor = Teal;
         save.ForeColor = Color.White;
         save.FlatStyle = FlatStyle.Flat;
-        save.Click += delegate { SaveProfile(); };
+        save.Click += async delegate { await SaveProfile(); };
         foreach (Button b in new Button[] { test, cancel, save })
         {
             b.Margin = new Padding(0, 0, b == test ? px(140) : b == cancel ? px(10) : 0, 0);
@@ -350,11 +362,23 @@ sealed class SettingsForm : Form
         finally { if (!IsDisposed) test.Enabled = save.Enabled = server.Enabled = token.Enabled = true; }
     }
 
-    void SaveProfile()
+    async Task SaveProfile()
     {
         try
         {
             Profile p = Read(true);
+            if (p.Ids[0] == p.Ids[1]) throw new FormatException("Choose two different required sensors.");
+            layout.Enabled = false;
+            Report("Checking grid and battery readings before saving...", false);
+            using (var client = p.Client())
+            using (var body = new StringContent(p.Query(), Encoding.UTF8, "application/json"))
+            using (var response = await client.PostAsync(p.Server + "/api/template", body))
+            {
+                if (IsDisposed || !Visible) return;
+                response.EnsureSuccessStatusCode();
+                Profile.CheckReadings(await response.Content.ReadAsStringAsync());
+            }
+            if (IsDisposed || !Visible) return;
             if (startup.Checked != originalStartup) StartupLink.Set(startup.Checked);
             try { p.Save(Profile.Folder); }
             catch
@@ -366,6 +390,9 @@ sealed class SettingsForm : Form
             DialogResult = DialogResult.OK;
         }
         catch (FormatException ex) { Report(ex.Message, true); }
+        catch (HttpRequestException) { Report("Connection failed. Check the server and token. Nothing saved.", true); }
+        catch (TaskCanceledException) { Report("Connection timed out. Nothing saved.", true); }
         catch (Exception) { Report("Cannot save settings. Check access to the local profile and Startup folders.", true); }
+        finally { if (!IsDisposed) layout.Enabled = true; }
     }
 }

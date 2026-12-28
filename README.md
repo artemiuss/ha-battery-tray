@@ -9,13 +9,21 @@ See the state of your home battery while working on Windows. The number is the c
 
 ![Battery Tray with simulated readings](docs/preview.png)
 
+## Stable updates
+
+Right-click the tray icon and choose **Check for updates** to review a newer stable GitHub release and restart. **Automatically install stable updates** is off by default. Enabling it allows unattended installation at startup and daily while running. Enable this only if you trust the publisher, the release workflow and the folder permissions. Turn it off from the same menu.
+
+The updater uses a separate unauthenticated client, checks the GitHub asset digests, the release checksum file and the embedded version, and keeps a copy named **BatteryTray.exe.*.bak** next to the program. The release is unsigned. Checksums detect corruption but cannot protect against a compromised publishing account. Only the EXE is replaced. The folder must be writable and allow renaming a running executable.
+
+To revert, disable automatic installation, exit, move the new EXE aside and rename the saved backup to **BatteryTray.exe**. If the app cannot start, remove the **automatic-updates** file under the local BatteryTray profile folder before starting the previous version. Existing profile and startup files stay in place.
+
 ## Quick start
 
 1. Download **BatteryTray.exe** from the release. Check its SHA-256 against the release checksum. This is an unsigned Windows build for .NET Framework 4.8.
 2. Place the app in a folder only trusted users can write to. Start it and enter your Home Assistant URL. Prefer HTTPS. Plain HTTP exposes credentials on the network.
 3. Select **Create a token** and create a long-lived access token in a dedicated Home Assistant profile with the minimum access required. Paste it in the settings window.
 4. Select **Test connection** to load the entity lists. Pick a grid entity reporting on/off and a numeric battery percentage. You can also type IDs directly. Leave optional fields blank if you lack a sensor.
-5. Enter the dashboard path (for example '/energy'), optionally enable sign-in startup, then click **Save settings**. Left-click the tray icon to visit the dashboard. Right-click → **Settings** to make changes without restarting.
+5. Enter the dashboard path (for example '/energy'), optionally enable sign-in startup, then click **Save settings**. Saving requires a successful read of the grid and charge values. Left-click the tray icon to visit the dashboard. Right-click → **Settings** to make changes without restarting.
 
 ![Windows settings window with example entities](docs/settings.png)
 
@@ -49,7 +57,7 @@ To uninstall, exit the app, remove the shortcut and program folder, revoke its t
 
 ## Upgrade and rollback
 
-Until you save in the new window, v0.3 reads the original **settings.ini**, **url.txt** and encrypted **token.dat**. Saving creates a separate profile that takes precedence on subsequent starts. Older versions only read the original files. Keep them private. Revoke old tokens if you retire that configuration.
+Until you save in the settings window, BatteryTray reads the original **settings.ini**, **url.txt** and encrypted **token.dat**. Saving creates a separate profile that takes precedence on subsequent starts. Older versions only read the original files. Keep them private. Revoke old tokens if you retire that configuration.
 
 Exit BatteryTray. Keep a copy of the old executable and leave `settings.ini` and `url.txt` in place. Compare `Get-FileHash .\BatteryTray.exe -Algorithm SHA256` with the matching line of `SHA256SUMS.txt`. Replace only the executable and reopen the application. Check the grid indicator and tooltip. To revert, exit the app and restore your saved executable.
 

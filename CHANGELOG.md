@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.4.0
+
+- Check stable GitHub releases manually or opt into automatic installation and restart.
+- Verify asset hashes and assembly version, keep a backup and isolate update requests from Home Assistant credentials.
+- Require usable grid and battery readings before saving new settings. Existing settings still load offline.
+- Test malformed releases, damaged downloads, replacement and invalid readings in Windows CI.
+
+[Compare with v0.3.0](https://github.com/artemiuss/ha-battery-tray/compare/v0.3.0...v0.4.0)
+
 ## v0.3.0
 
 - Configure the server, dashboard, entities and sign-in shortcut from Windows.

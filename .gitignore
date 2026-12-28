@@ -9,3 +9,6 @@ secrets.yaml
 .storage/
 __pycache__/
 .DS_Store
+*.exe.*.bak
+*.exe.*.tmp
+*.exe.*.failed

@@ -82,6 +82,53 @@ try {
     $config.Save($work)
     Assert-TrayResult ($profile::Load($custom, $work).Token -eq 'new.value') 'replace saved profile'
 
+    $updates = $assembly.GetType('Updates', $true)
+    $bytes = [IO.File]::ReadAllBytes($exe)
+    $hash = $updates::Hash($bytes)
+    $sum = [Text.Encoding]::ASCII.GetBytes("$hash *BatteryTray.exe")
+    $version = $assembly.GetName().Version
+    $tag = 'v' + $version.ToString(3)
+    $data = @{
+        tag_name = $tag
+        draft = $false
+        prerelease = $false
+        assets = @(
+            @{name='BatteryTray.exe';digest="sha256:$hash"},
+            @{name='SHA256SUMS.txt';digest=('sha256:' + $updates::Hash($sum))}
+        )
+    }
+    $release = $updates::Parse(($data | ConvertTo-Json -Depth 5))
+    $updates::Verify($release,$bytes,$sum)
+    Assert-TrayResult ($updates::VersionOf($tag) -eq $version) 'stable version and verified hashes'
+    $client = $updates::Client()
+    try {
+        Assert-TrayResult ($null -eq $client.DefaultRequestHeaders.Authorization) 'no HA credentials in update requests'
+    } finally { $client.Dispose() }
+    Assert-TrayResult ($updates::Trusted([Uri]'https://release-assets.githubusercontent.com/file') -and
+        -not $updates::Trusted([Uri]'https://github.com.example.org/file') -and
+        -not $updates::Trusted([Uri]'http://github.com/file')) 'HTTPS release host allowlist'
+    function Assert-Rejected([scriptblock]$test, $label) {
+        $rejected = $false
+        try { & $test | Out-Null } catch { $rejected = $true }
+        Assert-TrayResult $rejected $label
+    }
+    Assert-Rejected { $updates::VersionOf('v1.0.0-beta') } 'reject beta tag'
+    Assert-Rejected { $updates::Verify($release,[byte[]]@(0,1),$sum) } 'reject damaged executable'
+    Assert-Rejected { $updates::Verify($release,$bytes,[byte[]]@(0,1)) } 'reject damaged checksum list'
+    $data.prerelease = $true
+    Assert-Rejected { $updates::Parse(($data | ConvertTo-Json -Depth 5)) } 'reject prerelease'
+    $target = Join-Path $work 'test.exe'
+    [IO.File]::WriteAllText($target,'previous')
+    Assert-Rejected { $updates::Replace($target,$bytes,[version]'9.9.9.0') } 'reject mismatched assembly version'
+    $backup = $updates::Replace($target,$bytes,$version)
+    Assert-TrayResult ([IO.File]::ReadAllText($backup) -eq 'previous' -and
+        (Get-FileHash $target).Hash -eq $hash) 'install verified binary and retain previous file'
+    $profile::CheckReadings('off|0||||')
+    $profile::CheckReadings('on|100||||')
+    foreach ($bad in @('off|NaN','off|101','off|unknown','unknown|60','on|-1')) {
+        Assert-Rejected { $profile::CheckReadings($bad) } "reject unusable readings $bad"
+    }
+
     Add-Type -AssemblyName System.Drawing
     foreach ($size in @(16, 24, 32, 48)) {
         $png = Join-Path $work "icon-$size.png"

@@ -22,8 +22,8 @@ using System.Windows.Forms;
 
 [assembly: AssemblyTitle("Inverter Battery Tray")]
 [assembly: AssemblyProduct("Inverter Battery Tray")]
-[assembly: AssemblyVersion("0.3.0.0")]
-[assembly: AssemblyFileVersion("0.3.0.0")]
+[assembly: AssemblyVersion("0.4.0.0")]
+[assembly: AssemblyFileVersion("0.4.0.0")]
 
 static class Native
 {
@@ -105,7 +105,8 @@ class TrayApp : ApplicationContext
     Icon currentIcon;
     IntPtr currentHandle = IntPtr.Zero;
     string currentKey = "";
-    bool busy;
+    bool busy, checking, closing;
+    DateTime nextCheck = DateTime.MinValue;
     int failures;
 
     public TrayApp(string appDir)
@@ -123,16 +124,52 @@ class TrayApp : ApplicationContext
         menu.Items.Add(new ToolStripMenuItem("Refresh now", null, delegate { Poll(); }));
         menu.Items.Add(new ToolStripMenuItem("Settings...", null, delegate { EditSettings(); }));
         menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add(new ToolStripMenuItem("Check for updates...", null, delegate { CheckUpdates(false); }));
+        var automatic = new ToolStripMenuItem("Automatically install stable updates") { Checked = Updates.Enabled };
+        automatic.Click += delegate {
+            if (!automatic.Checked && MessageBox.Show("Allow BatteryTray to install unsigned stable releases from GitHub " +
+                "and restart automatically? Only enable this if you trust the publisher and the installation folder.",
+                "BatteryTray", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+                return;
+            try { Updates.Set(!automatic.Checked); automatic.Checked = Updates.Enabled; }
+            catch { MessageBox.Show("Cannot save update preferences.", "BatteryTray"); }
+        };
+        menu.Items.Add(automatic);
+        menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(new ToolStripMenuItem("Exit", null, delegate { Quit(); }));
         tray.ContextMenuStrip = menu;
         tray.MouseClick += delegate(object s, MouseEventArgs e) { if (e.Button == MouseButtons.Left) OpenDashboard(); };
 
         tray.Visible = true;
         timer.Interval = PollMs;
-        timer.Tick += delegate { Poll(); };
+        timer.Tick += delegate {
+            Poll();
+            if (DateTime.UtcNow >= nextCheck && automatic.Checked && settings == null && !checking)
+            {
+                nextCheck = DateTime.UtcNow.AddDays(1);
+                CheckUpdates(true);
+            }
+        };
         timer.Start();
         Connect(profile);
         if (http == null) SynchronizationContext.Current.Post(delegate { EditSettings(); }, null);
+    }
+
+    async void CheckUpdates(bool automatic)
+    {
+        if (checking || settings != null || closing) return;
+        checking = true;
+        try
+        {
+            if (await Updates.Run(automatic, () => settings == null && !closing)) Quit();
+        }
+        catch
+        {
+            if (!closing)
+                tray.ShowBalloonTip(7000, "BatteryTray",
+                    "Update failed. Check GitHub access, release checksums and folder permissions.", ToolTipIcon.Warning);
+        }
+        finally { checking = false; }
     }
 
     void Connect(Profile next)
@@ -322,6 +359,7 @@ class TrayApp : ApplicationContext
 
     void Quit()
     {
+        closing = true;
         if (settings != null) settings.Close();
         timer.Stop();
         if (http != null) http.Dispose();
@@ -379,7 +417,12 @@ static class Program
         bool createdNew;
         using (var mutex = new Mutex(true, "Local\\InverterBatteryTray", out createdNew))
         {
-            if (!createdNew) return 0; // already running
+            if (!createdNew)
+            {
+                if (args.Length != 1 || args[0] != "--updated") return 0;
+                try { if (!mutex.WaitOne(TimeSpan.FromSeconds(15))) return 1; }
+                catch (AbandonedMutexException) { /* The previous process has exited. */ }
+            }
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
