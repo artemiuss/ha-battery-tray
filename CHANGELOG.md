@@ -3,7 +3,7 @@
 ## v0.6.0
 
 - Require fresh authorization for non-default legacy URLs. Test profile isolation, draft releases, duplicate assets and fallback preferences.
-- Add Russian documentation and the [collection site](https://artemiuss.github.io/ha-power-suite/).
+- Link to the [collection site](https://artemiuss.github.io/ha-power-suite/).
 - Configure weekly Dependabot checks for the repository workflows.
 
 [Compare with v0.5.0](https://github.com/artemiuss/ha-battery-tray/compare/v0.5.0...v0.6.0)
