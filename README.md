@@ -9,6 +9,14 @@ See the state of your home battery while working on Windows. The number is the c
 
 ![Battery Tray with simulated readings](docs/preview.png)
 
+## Windows notifications
+
+Right-click the tray icon → **Notifications**. Grid loss and restoration alerts are enabled by default. The low battery threshold defaults to 20%. You can change it or switch either alert off independently. **Test notification** sends a local sample without changing your devices.
+
+The first valid reading after startup or a profile change sets the baseline silently. A low alert fires when charge reaches or drops below the threshold and resets after charging five percentage points above it. Losing grid power while already low also warns you. Simultaneous alerts share one notification. Missing readings are ignored. Windows notification settings and Do Not Disturb may suppress the banner.
+
+Preferences live in **%LOCALAPPDATA%\\BatteryTray\\alerts.txt**. The token and server settings stay separate.
+
 ## Stable updates
 
 Right-click the tray icon and choose **Check for updates** to review a newer stable GitHub release and restart. **Automatically install stable updates** is off by default. Enabling it allows unattended installation at startup and daily while running. Enable this only if you trust the publisher, the release workflow and the folder permissions. Turn it off from the same menu.

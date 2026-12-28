@@ -22,8 +22,8 @@ using System.Windows.Forms;
 
 [assembly: AssemblyTitle("Inverter Battery Tray")]
 [assembly: AssemblyProduct("Inverter Battery Tray")]
-[assembly: AssemblyVersion("0.4.0.0")]
-[assembly: AssemblyFileVersion("0.4.0.0")]
+[assembly: AssemblyVersion("0.5.0.0")]
+[assembly: AssemblyFileVersion("0.5.0.0")]
 
 static class Native
 {
@@ -94,6 +94,68 @@ static class IconPainter
     }
 }
 
+// Track only usable samples. A fresh profile starts quietly, including during an outage.
+sealed class PowerAlerts
+{
+    public bool Grid = true;
+    public int Threshold = 20;
+    string previous;
+    bool low;
+
+    public static readonly int[] Choices = { 0, 10, 15, 20, 25, 30, 40, 50 };
+
+    public static PowerAlerts Load(string folder)
+    {
+        try
+        {
+            string[] parts = File.ReadAllLines(Path.Combine(folder, "alerts.txt"));
+            int value;
+            if (parts.Length == 2 && (parts[0] == "on" || parts[0] == "off") &&
+                Int32.TryParse(parts[1], out value) && Array.IndexOf(Choices, value) >= 0)
+                return new PowerAlerts { Grid = parts[0] == "on", Threshold = value };
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        return new PowerAlerts();
+    }
+
+    public void Save(string folder, bool grid, int threshold)
+    {
+        if (Array.IndexOf(Choices, threshold) < 0) throw new ArgumentOutOfRangeException("threshold");
+        Directory.CreateDirectory(folder);
+        File.WriteAllLines(Path.Combine(folder, "alerts.txt"), new string[] {
+            grid ? "on" : "off", threshold.ToString(CultureInfo.InvariantCulture)
+        });
+        Grid = grid;
+        if (Threshold != threshold) Reset();
+        Threshold = threshold;
+    }
+
+    public void Reset()
+    {
+        previous = null;
+        low = false;
+    }
+
+    public string Observe(string grid, double charge)
+    {
+        if ((grid != "on" && grid != "off") || Double.IsNaN(charge) || charge < 0 || charge > 100)
+            return "";
+        bool below = Threshold > 0 && charge <= Threshold;
+        bool outage = previous == "on" && grid == "off";
+        bool restored = previous == "off" && grid == "on";
+        bool warn = previous != null && below && (!low || outage);
+        if (below) low = true;
+        else if (charge >= Threshold + 5) low = false;
+        previous = grid;
+
+        string message = Grid && outage ? "Grid power lost." : Grid && restored ? "Grid power restored." : "";
+        if (warn) message += (message == "" ? "" : " ") + "Low battery.";
+        if (message == "") return "";
+        return message + " Charge " + charge.ToString("0.#", CultureInfo.CurrentCulture) + "%.";
+    }
+}
+
 class TrayApp : ApplicationContext
 {
     const int PollMs = 10000;
@@ -108,6 +170,7 @@ class TrayApp : ApplicationContext
     bool busy, checking, closing;
     DateTime nextCheck = DateTime.MinValue;
     int failures;
+    readonly PowerAlerts alerts = PowerAlerts.Load(Profile.Folder);
 
     public TrayApp(string appDir)
     {
@@ -123,6 +186,7 @@ class TrayApp : ApplicationContext
         menu.Items.Add(open);
         menu.Items.Add(new ToolStripMenuItem("Refresh now", null, delegate { Poll(); }));
         menu.Items.Add(new ToolStripMenuItem("Settings...", null, delegate { EditSettings(); }));
+        menu.Items.Add(AlertMenu());
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(new ToolStripMenuItem("Check for updates...", null, delegate { CheckUpdates(false); }));
         var automatic = new ToolStripMenuItem("Automatically install stable updates") { Checked = Updates.Enabled };
@@ -155,6 +219,41 @@ class TrayApp : ApplicationContext
         if (http == null) SynchronizationContext.Current.Post(delegate { EditSettings(); }, null);
     }
 
+    ToolStripMenuItem AlertMenu()
+    {
+        var menu = new ToolStripMenuItem("Notifications");
+        var grid = new ToolStripMenuItem("Grid loss and restoration") { Checked = alerts.Grid };
+        grid.Click += delegate {
+            SaveAlerts(!alerts.Grid, alerts.Threshold);
+            grid.Checked = alerts.Grid;
+        };
+        menu.DropDownItems.Add(grid);
+        var battery = new ToolStripMenuItem("Low battery");
+        foreach (int value in PowerAlerts.Choices)
+        {
+            int threshold = value;
+            var choice = new ToolStripMenuItem(value == 0 ? "Off" : value + "%") { Checked = value == alerts.Threshold };
+            choice.Tag = threshold;
+            choice.Click += delegate {
+                SaveAlerts(alerts.Grid, threshold);
+                foreach (ToolStripMenuItem item in battery.DropDownItems)
+                    item.Checked = (int)item.Tag == alerts.Threshold;
+            };
+            battery.DropDownItems.Add(choice);
+        }
+        menu.DropDownItems.Add(battery);
+        menu.DropDownItems.Add(new ToolStripMenuItem("Test notification", null, delegate {
+            tray.ShowBalloonTip(6000, "BatteryTray", "Test notification. Your devices are unchanged.", ToolTipIcon.Info);
+        }));
+        return menu;
+    }
+
+    void SaveAlerts(bool grid, int threshold)
+    {
+        try { alerts.Save(Profile.Folder, grid, threshold); }
+        catch { MessageBox.Show("Could not save notification preferences.", "BatteryTray"); }
+    }
+
     async void CheckUpdates(bool automatic)
     {
         if (checking || settings != null || closing) return;
@@ -175,6 +274,7 @@ class TrayApp : ApplicationContext
     void Connect(Profile next)
     {
         HttpClient previous = http;
+        alerts.Reset();
         profile = next;
         http = next.Token.Length == 0 ? null : next.Client();
         if (previous != null) previous.Dispose();
@@ -326,6 +426,10 @@ class TrayApp : ApplicationContext
         string label = pct.ToString(CultureInfo.InvariantCulture);
         Show(grid == "on" ? IconPainter.Green : IconPainter.Red, label,
             FormatTip(p, grid, pct, DateTime.UtcNow));
+        string message = alerts.Observe(grid, soc.Value);
+        if (message != "")
+            tray.ShowBalloonTip(8000, "BatteryTray", message,
+                grid == "off" || soc.Value <= alerts.Threshold ? ToolTipIcon.Warning : ToolTipIcon.Info);
     }
 
     void Show(Color bg, string label, string tip)

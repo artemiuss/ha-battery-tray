@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.5.0
+
+- Show local Windows alerts for grid loss, restoration and low charge.
+- Combine simultaneous events and avoid repeat alerts near the threshold.
+- Add menu controls, a test notification and checks for quiet startup and saved preferences.
+
+[Compare with v0.4.0](https://github.com/artemiuss/ha-battery-tray/compare/v0.4.0...v0.5.0)
+
 ## v0.4.0
 
 - Check stable GitHub releases manually or opt into automatic installation and restart.

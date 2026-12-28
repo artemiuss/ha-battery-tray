@@ -129,6 +129,29 @@ try {
         Assert-Rejected { $profile::CheckReadings($bad) } "reject unusable readings $bad"
     }
 
+    $alertsType = $assembly.GetType('PowerAlerts',$true)
+    $alerts = $alertsType::Load($work)
+    Assert-TrayResult ($alerts.Grid -and $alerts.Threshold -eq 20) 'default alerts'
+    Assert-TrayResult ($alerts.Observe('off',15) -eq '') 'quiet startup during outage'
+    Assert-TrayResult ($alerts.Observe('on',40) -match 'restored') 'grid restored'
+    Assert-TrayResult ($alerts.Observe('unknown',0) -eq '') 'ignore missing states'
+    Assert-TrayResult ($alerts.Observe('off',30) -match 'lost') 'grid loss'
+    Assert-TrayResult ($alerts.Observe('off',30) -eq '') 'no repeat on stable grid'
+    Assert-TrayResult ($alerts.Observe('off',20.1) -eq '') 'do not round trigger threshold'
+    Assert-TrayResult ($alerts.Observe('off',20) -match 'Low battery') 'inclusive low alert'
+    Assert-TrayResult ($alerts.Observe('off',24) -eq '' -and $alerts.Observe('off',19) -eq '') 'no repeated alerts near threshold'
+    Assert-TrayResult ($alerts.Observe('off',25) -eq '' -and $alerts.Observe('off',19) -match 'Low battery') 'rearm after five points'
+    $alerts.Reset()
+    $null = $alerts.Observe('on',80)
+    Assert-TrayResult ($alerts.Observe('off',10) -match 'lost.*Low battery') 'coalesce simultaneous alerts'
+    $alerts.Save($work,$false,0)
+    $alerts = $alertsType::Load($work)
+    $null = $alerts.Observe('on',90)
+    Assert-TrayResult ($alerts.Observe('off',5) -eq '') 'both preferences persist'
+    $alerts.Save($work,$false,30)
+    $null = $alerts.Observe('on',90)
+    Assert-TrayResult ($alerts.Observe('off',30) -match '^Low battery') 'independent low charge alert'
+
     Add-Type -AssemblyName System.Drawing
     foreach ($size in @(16, 24, 32, 48)) {
         $png = Join-Path $work "icon-$size.png"
