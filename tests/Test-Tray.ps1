@@ -152,6 +152,36 @@ try {
     $null = $alerts.Observe('on',90)
     Assert-TrayResult ($alerts.Observe('off',30) -match '^Low battery') 'independent low charge alert'
 
+    $legacy = Join-Path $work 'legacy'
+    New-Item -ItemType Directory -Path $legacy | Out-Null
+    $fake = [Text.Encoding]::UTF8.GetBytes('demo.legacy.test')
+    $blob = [Security.Cryptography.ProtectedData]::Protect($fake,$null,[Security.Cryptography.DataProtectionScope]::CurrentUser)
+    [IO.File]::WriteAllBytes((Join-Path $legacy 'token.dat'),$blob)
+    $first = $profile::Load($legacy,$legacy)
+    Assert-TrayResult ($first.Token -eq 'demo.legacy.test') 'default legacy server migration'
+    [IO.File]::WriteAllText((Join-Path $legacy 'url.txt'),'https://other.example.org')
+    $changed = $profile::Load($legacy,$legacy)
+    Assert-TrayResult ($changed.Token -eq '' -and $changed.Server -eq 'https://other.example.org') 'custom legacy URL requires fresh token'
+    $bound = $profile::Load($legacy,$work)
+    Assert-TrayResult ($bound.Server -eq 'https://example.org') 'legacy URL cannot override bound profile'
+    foreach($invalid in @('//outside','file:///example','https://example.org?x=1','https://example.org/#test')) {
+        Assert-Rejected { $profile::Normalize($invalid) } 'reject invalid server'
+    }
+    Assert-Rejected { $profile::ResolveToken($loaded.Server,"bad token",$loaded) } 'reject malformed token'
+    $data.prerelease = $false
+    $data.draft = $true
+    Assert-Rejected { $updates::Parse(($data | ConvertTo-Json -Depth 5)) } 'reject draft release'
+    $data.draft = $false
+    $data.assets += $data.assets[0]
+    $duplicate = $updates::Parse(($data | ConvertTo-Json -Depth 5))
+    Assert-Rejected { $updates::Verify($duplicate,$bytes,$sum) } 'reject duplicate release asset'
+    $wrong = [Text.Encoding]::ASCII.GetBytes("$hash *Other.exe")
+    $release.assets[1].digest = 'sha256:' + $updates::Hash($wrong)
+    Assert-Rejected { $updates::Verify($release,$bytes,$wrong) } 'verify binary name in checksum list'
+    [IO.File]::WriteAllText((Join-Path $work 'alerts.txt'),"off" + [Environment]::NewLine + "105")
+    $fallback = $alertsType::Load($work)
+    Assert-TrayResult ($fallback.Grid -and $fallback.Threshold -eq 20) 'corrupt alert preferences fall back to defaults'
+
     Add-Type -AssemblyName System.Drawing
     foreach ($size in @(16, 24, 32, 48)) {
         $png = Join-Path $work "icon-$size.png"

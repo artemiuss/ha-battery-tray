@@ -16,7 +16,8 @@ sealed class Profile
     public string[] Ids = { "binary_sensor.inverter_grid", "sensor.inverter_battery",
         "sensor.inverter_battery_runtime", "sensor.inverter_battery_time_to_full",
         "sensor.inverter_battery_power", "sensor.last_grid_outage" };
-    public string Server = "http://homeassistant:8123", Dashboard = "/", Token = "";
+    const string DefaultServer = "http://homeassistant:8123";
+    public string Server = DefaultServer, Dashboard = "/", Token = "";
     public static readonly string Folder = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BatteryTray");
 
@@ -73,8 +74,9 @@ sealed class Profile
 
     public HttpClient Client()
     {
-        var client = new HttpClient(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false });
+        var client = new HttpClient(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false, UseCookies = false });
         client.Timeout = TimeSpan.FromSeconds(8);
+        client.MaxResponseContentBufferSize = 4 * 1024 * 1024;
         client.DefaultRequestHeaders.Authorization =
             new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", Token);
         return client;
@@ -136,7 +138,9 @@ sealed class Profile
         {
             Profile legacy = Legacy(dir);
             string tokenPath = Path.Combine(folder, "token.dat");
-            if (File.Exists(tokenPath)) legacy.Token = Decrypt(tokenPath).Trim();
+            // token.dat has no server binding. An editable URL file cannot authorize a new destination.
+            if (legacy.Server == DefaultServer && File.Exists(tokenPath))
+                legacy.Token = ResolveToken(legacy.Server, Decrypt(tokenPath), legacy);
             return legacy;
         }
         string[] parts = Decrypt(path).Split('\n');
@@ -144,6 +148,7 @@ sealed class Profile
         Profile p = new Profile { Server = parts[0], Token = parts[1], Dashboard = parts[2] };
         Array.Copy(parts, 3, p.Ids, 0, Keys.Length);
         p.Validate();
+        p.Token = ResolveToken(p.Server, p.Token, p);
         return p;
     }
 }

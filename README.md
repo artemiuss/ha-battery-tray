@@ -1,5 +1,7 @@
 # Battery Tray
 
+**English** · [Русский](README.ru.md) · [Project catalog](https://artemiuss.github.io/ha-power-suite/)
+
 See the state of your home battery while working on Windows. The number is the charge percentage. Green means the grid is available, red means an outage and grey means the application cannot currently read the inverter.
 
 [![CI](https://github.com/artemiuss/ha-battery-tray/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/artemiuss/ha-battery-tray/actions/workflows/ci.yml)
@@ -65,7 +67,7 @@ To uninstall, exit the app, remove the shortcut and program folder, revoke its t
 
 ## Upgrade and rollback
 
-Until you save in the settings window, BatteryTray reads the original **settings.ini**, **url.txt** and encrypted **token.dat**. Saving creates a separate profile that takes precedence on subsequent starts. Older versions only read the original files. Keep them private. Revoke old tokens if you retire that configuration.
+Version 0.6 only reuses legacy **token.dat** with the original default server. If you use a custom **url.txt**, verify the address and enter your token once in Settings. Saving binds the server and token in the protected profile. Existing **profile.dat** files take precedence. Keep all legacy files private.
 
 Exit BatteryTray. Keep a copy of the old executable and leave `settings.ini` and `url.txt` in place. Compare `Get-FileHash .\BatteryTray.exe -Algorithm SHA256` with the matching line of `SHA256SUMS.txt`. Replace only the executable and reopen the application. Check the grid indicator and tooltip. To revert, exit the app and restore your saved executable.
 
