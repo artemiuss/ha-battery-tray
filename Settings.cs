@@ -156,7 +156,7 @@ sealed class Profile
 // Optional target time and load sensors. Kept outside profile.dat so older versions can still read it.
 sealed class Autonomy
 {
-    public string Target = "input_datetime.grid_autonomy_target", House = "", Energy = "";
+    public string Target = "input_datetime.grid_autonomy_target", Schedule = "", House = "", Energy = "";
     public string[] Loads = new string[0];
     const string FileName = "autonomy.ini";
     const string Entity = @"^[a-z][a-z0-9_]*\.[a-z0-9_]+\z";
@@ -176,6 +176,8 @@ sealed class Autonomy
         if (Target != "" && !Regex.IsMatch(Target, "^" + Clock + @"\z") &&
             !Regex.IsMatch(Target, @"^(input_datetime|time)\.[a-z0-9_]+\z"))
             throw new FormatException("Target time must be HH:MM or a time-only input_datetime helper.");
+        if (Schedule != "" && !Regex.IsMatch(Schedule, @"^sensor\.[a-z0-9_]+\z"))
+            throw new FormatException("Enter the ID of the Electricity sensor from Yasno Outages.");
         if (House != "" && !Regex.IsMatch(House, Entity))
             throw new FormatException("Enter a valid entity ID for house load.");
         if (Energy != "" && !Regex.IsMatch(Energy, Entity))
@@ -197,6 +199,7 @@ sealed class Autonomy
                 if (sep <= 0) continue;
                 string key = line.Substring(0, sep).Trim(), value = line.Substring(sep + 1).Trim();
                 if (key == "target") plan.Target = value;
+                else if (key == "schedule") plan.Schedule = value;
                 else if (key == "house") plan.House = value;
                 else if (key == "energy") plan.Energy = value;
                 else if (key == "loads") plan.Loads = ParseLoads(value);
@@ -215,7 +218,7 @@ sealed class Autonomy
         Validate();
         Directory.CreateDirectory(folder);
         File.WriteAllLines(Path.Combine(folder, FileName), new string[] {
-            "target=" + Target, "house=" + House, "energy=" + Energy, "loads=" + string.Join(",", Loads)
+            "target=" + Target, "schedule=" + Schedule, "house=" + House, "energy=" + Energy, "loads=" + string.Join(",", Loads)
         });
     }
 
@@ -225,20 +228,30 @@ sealed class Autonomy
             "state_attr('" + id + "', 'friendly_name') or '" + id + "']";
     }
 
+    // Raw states of all sensors on the device of the configured one. Advice decides which of them to trust.
+    static string ReadSchedule(string id)
+    {
+        return "{% set ns = namespace(s=[]) %}{% for e in device_entities(device_id('" + id + "')) %}" +
+            "{% set ns.s = ns.s + [[e, states(e), state_attr(e, 'icon')]] %}{% endfor %}";
+    }
+
     // Home Assistant resolves the next occurrence, so its time zone and daylight saving rules apply.
     public string Query(Profile profile)
     {
         profile.Validate();
         Validate();
-        if (Target == "") throw new FormatException("No target time.");
-        string time = Target.IndexOf(':') > 0 ? "'" + Target + "'" : "states('" + Target + "')";
+        if (Target == "" && Schedule == "") throw new FormatException("No target time.");
+        string time = Target == "" || Target.IndexOf(':') > 0 ? "'" + Target + "'" : "states('" + Target + "')";
         return "{\"template\":\"{% set t = " + time + " %}" +
             "{% set ok = t | regex_match('^" + Clock + "(:[0-5][0-9])?$') %}" +
             "{% set d = today_at(t) if ok else none %}" +
+            (Schedule == "" ? "" : ReadSchedule(Schedule)) +
             "{{ {'now': as_timestamp(now()), 'raw': t, " +
             "'target': as_timestamp(d if d > now() else d + timedelta(days=1)) if ok else none, " +
             "'runtime': " + Read(profile.Ids[2]) + ", 'battery': " + Read(profile.Ids[4]) + ", " +
             "'house': " + Read(House) + ", 'energy': " + Read(Energy) + ", " +
+            (Schedule == "" ? "" : "'schedule': {'state': states('" + Schedule + "'), " +
+                "'end': state_attr('" + Schedule + "', 'event_end'), 'sensors': ns.s}, ") +
             "'loads': [" + string.Join(", ", Array.ConvertAll(Loads, id => Read(id))) + "]} | to_json }}\"}";
     }
 }
@@ -273,7 +286,7 @@ sealed class SettingsForm : Form
     readonly TextBox server = new TextBox(), token = new TextBox(), dashboard = new TextBox();
     readonly ComboBox[] sensors = new ComboBox[6];
     readonly Autonomy currentPlan;
-    readonly ComboBox target = new ComboBox(), house = new ComboBox(), energy = new ComboBox();
+    readonly ComboBox target = new ComboBox(), schedule = new ComboBox(), house = new ComboBox(), energy = new ComboBox();
     readonly TextBox loads = new TextBox();
     readonly CheckBox startup = new CheckBox();
     readonly Label message = new Label();
@@ -362,9 +375,6 @@ sealed class SettingsForm : Form
         layout.ColumnCount = 2;
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, px(146)));
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, px(370)));
-        var title = Caption("BatteryTray", false);
-        title.Font = new Font("Segoe UI", 15, FontStyle.Bold);
-        Wide(title);
         Wide(Caption("HOME ASSISTANT", true));
         server.Text = profile.Server;
         dashboard.Text = profile.Dashboard;
@@ -394,6 +404,7 @@ sealed class SettingsForm : Form
         }
         Wide(Caption("Autonomy target (optional, read-only)", true));
         Choice("Target time or helper", target, plan.Target);
+        Choice("Yasno Outages sensor", schedule, plan.Schedule);
         Choice("House load (W, kW)", house, plan.House);
         Choice("Usable energy (kWh)", energy, plan.Energy);
         loads.Text = string.Join(", ", plan.Loads);
@@ -454,10 +465,22 @@ sealed class SettingsForm : Form
 
     Autonomy ReadPlan()
     {
-        var plan = new Autonomy { Target = target.Text.Trim(), House = house.Text.Trim(),
+        var plan = new Autonomy { Target = target.Text.Trim(), Schedule = schedule.Text.Trim(), House = house.Text.Trim(),
             Energy = energy.Text.Trim(), Loads = Autonomy.ParseLoads(loads.Text) };
         plan.Validate();
         return plan;
+    }
+
+    // All entity IDs, then the Electricity sensors of Yasno Outages. Their IDs depend on the address and language.
+    const string DiscoverQuery = "{\"template\":\"{{ states | map(attribute='entity_id') | list | sort | join('|') }}#" +
+        "{% for e in integration_entities('yasno_outages') | sort if 'outage' in (state_attr(e, 'options') or []) %}{{ e }}|{% endfor %}\"}";
+
+    static List<string> ParseIds(string text)
+    {
+        var ids = new List<string>();
+        foreach (string id in text.Trim().Split('|'))
+            if (Regex.IsMatch(id, @"^[a-z][a-z0-9_]*\.[a-z0-9_]+\z")) ids.Add(id);
+        return ids;
     }
 
     async Task Discover()
@@ -467,9 +490,8 @@ sealed class SettingsForm : Form
         try
         {
             Profile p = Read(false);
-            const string request = "{\"template\":\"{{ states | map(attribute='entity_id') | list | sort | join('|') }}\"}";
             using (var client = p.Client())
-            using (var body = new StringContent(request, Encoding.UTF8, "application/json"))
+            using (var body = new StringContent(DiscoverQuery, Encoding.UTF8, "application/json"))
             using (var response = await client.PostAsync(p.Server + "/api/template", body))
             {
                 if (IsDisposed) return;
@@ -480,9 +502,8 @@ sealed class SettingsForm : Form
                 }
                 string text = await response.Content.ReadAsStringAsync();
                 if (IsDisposed) return;
-                var ids = new List<string>();
-                foreach (string id in text.Trim().Split('|'))
-                    if (Regex.IsMatch(id, @"^[a-z][a-z0-9_]*\.[a-z0-9_]+\z")) ids.Add(id);
+                string[] lists = text.Split('#');
+                List<string> ids = ParseIds(lists[0]);
                 if (ids.Count == 0) { Report("No entity IDs returned. Check the server address.", true); return; }
                 for (int i = 0; i < sensors.Length; i++)
                 {
@@ -499,6 +520,7 @@ sealed class SettingsForm : Form
                     box.EndUpdate();
                 }
                 Fill(target, ids, "input_datetime.", "time.");
+                Fill(schedule, ParseIds(lists.Length > 1 ? lists[1] : ""), "sensor.");
                 Fill(house, ids, "sensor.", "number.", "input_number.");
                 Fill(energy, ids, "sensor.", "number.", "input_number.");
                 Report("Connected. " + ids.Count + " entities available. " +

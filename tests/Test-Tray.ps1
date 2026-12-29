@@ -186,20 +186,41 @@ try {
     $planType = $assembly.GetType('Autonomy',$true)
     $plan = $planType::Load($work)
     Assert-TrayResult ($plan.Target -eq 'input_datetime.grid_autonomy_target' -and $plan.House -eq '' -and
-        $plan.Energy -eq '' -and $plan.Loads.Length -eq 0) 'autonomy defaults for existing setups'
+        $plan.Schedule -eq '' -and $plan.Energy -eq '' -and $plan.Loads.Length -eq 0) 'autonomy defaults for existing setups'
     $query = ($plan.Query($config) | ConvertFrom-Json).template
     Assert-TrayResult ($query.Contains("states('input_datetime.grid_autonomy_target')") -and
         $query.Contains("'house': none") -and $query.Contains("'loads': []") -and
         -not $query.Contains($config.Token)) 'autonomy query without optional sensors or token'
+    $sample = [Activator]::CreateInstance($planType)
+    $sample.Target = '08:00'
+    $plain = @'
+{% set t = '08:00' %}{% set ok = t | regex_match('^([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9])?$') %}{% set d = today_at(t) if ok else none %}{{ {'now': as_timestamp(now()), 'raw': t, 'target': as_timestamp(d if d > now() else d + timedelta(days=1)) if ok else none, 'runtime': [states('sensor.a'), state_attr('sensor.a', 'unit_of_measurement'), state_attr('sensor.a', 'friendly_name') or 'sensor.a'], 'battery': none, 'house': none, 'energy': none, 'loads': []} | to_json }}
+'@
+    $lean = [Activator]::CreateInstance($profile)
+    $lean.Ids = [string[]]@('binary_sensor.g','sensor.s','sensor.a','','','')
+    Assert-TrayResult (($sample.Query($lean) | ConvertFrom-Json).template -ceq $plain) 'the request without a schedule is the same as in v0.7.0'
+    $sample.Schedule = 'sensor.demo_electricity'
+    $query = ($sample.Query($lean) | ConvertFrom-Json).template
+    Assert-TrayResult ($query -ceq $plain.Replace('{{ {', "{% set ns = namespace(s=[]) %}" +
+        "{% for e in device_entities(device_id('sensor.demo_electricity')) %}" +
+        "{% set ns.s = ns.s + [[e, states(e), state_attr(e, 'icon')]] %}{% endfor %}{{ {").Replace("'loads'",
+        "'schedule': {'state': states('sensor.demo_electricity'), 'end': state_attr('sensor.demo_electricity', 'event_end'), 'sensors': ns.s}, 'loads'")) 'one request reads the schedule and the fixed time'
+    $sample.Target = ''
+    Assert-TrayResult (($sample.Query($lean) | ConvertFrom-Json).template.StartsWith("{% set t = '' %}")) 'schedule without a fixed time'
+    foreach ($bad in @('electricity','binary_sensor.demo','sensor.Demo','sensor.a b',"sensor.x')) }}","sensor.x`n")) {
+        $sample.Schedule = $bad
+        Assert-Rejected { $sample.Query($lean) } "reject schedule sensor $bad"
+    }
     Assert-TrayResult (($config.Query() | ConvertFrom-Json).template.Split('|').Length -eq 6) 'six field query is unchanged'
     $plan.Target = '8:00'
+    $plan.Schedule = 'sensor.demo_electricity'
     $plan.House = 'sensor.house_power'
     $plan.Energy = 'sensor.usable_energy'
     $plan.Loads = $planType::ParseLoads('sensor.heater_power, sensor.lamp_power,sensor.heater_power')
     $plan.Save($work)
     $plan = $planType::Load($work)
     $query = ($plan.Query($config) | ConvertFrom-Json).template
-    Assert-TrayResult ($plan.Target -eq '08:00' -and $plan.House -eq 'sensor.house_power' -and
+    Assert-TrayResult ($plan.Target -eq '08:00' -and $plan.Schedule -eq 'sensor.demo_electricity' -and $plan.House -eq 'sensor.house_power' -and
         $plan.Energy -eq 'sensor.usable_energy' -and $plan.Loads.Length -eq 2 -and
         $query.Contains("set t = '08:00'") -and $query.Contains("states('sensor.lamp_power')")) 'autonomy settings round trip'
     Assert-TrayResult ($profile::Load($custom,$work).Query() -eq $config.Query()) 'protected profile stays readable'
@@ -208,10 +229,15 @@ try {
         Assert-Rejected { $plan.Validate() } "reject target $bad"
     }
     $plan.Target = ''
+    $plan.Schedule = ''
     $plan.Validate()
     Assert-Rejected { $plan.Query($config) } 'no request without a target'
     $plan.Loads = [string[]]@("sensor.x') }}")
     Assert-Rejected { $plan.Validate() } 'reject template text in noncritical loads'
+    [IO.File]::WriteAllLines((Join-Path $work 'autonomy.ini'),[string[]]@('target=07:30','house=sensor.house_power','energy=','loads=sensor.lamp_power'))
+    $plan = $planType::Load($work)
+    Assert-TrayResult ($plan.Target -eq '07:30' -and $plan.House -eq 'sensor.house_power' -and $plan.Loads.Length -eq 1 -and
+        $plan.Schedule -eq '') 'a v0.7.0 settings file loads without a schedule'
     [IO.File]::WriteAllText((Join-Path $work 'autonomy.ini'),'target=broken')
     Assert-TrayResult ($planType::Load($work).Target -eq 'input_datetime.grid_autonomy_target') 'corrupt autonomy settings fall back to defaults'
 
@@ -289,6 +315,222 @@ try {
         Assert-Rejected { $adviceType::Evaluate($bad,$false) } "reject autonomy response '$bad'"
     }
 
+    # Outage schedule. Cases use fixed UTC instants, so they do not depend on the time zone of this computer.
+    # The battery lasts two hours at 500 W. The fixed time is always 18 hours away.
+    function Get-Epoch([string]$iso) { [DateTimeOffset]::Parse($iso,[Globalization.CultureInfo]::InvariantCulture).ToUnixTimeSeconds() }
+    function Get-Clock($epoch) { [DateTimeOffset]::FromUnixTimeSeconds($epoch).LocalDateTime.ToString('HH:mm') }
+    # Today, tomorrow or a date, in the time zone of this computer.
+    function Get-When($epoch, $now) {
+        $time = [DateTimeOffset]::FromUnixTimeSeconds($epoch).LocalDateTime
+        $days = ($time.Date - [DateTimeOffset]::FromUnixTimeSeconds($now).LocalDateTime.Date).Days
+        $day = if ($days -eq 0) { 'today' } elseif ($days -eq 1) { 'tomorrow' } else { $time.ToString('d MMM',[Globalization.CultureInfo]::InvariantCulture) }
+        "$day $($time.ToString('HH:mm'))"
+    }
+    $icons = @{next_planned_outage='mdi:calendar-remove';next_probable_outage='mdi:calendar-question';next_connectivity='mdi:calendar-check'
+        schedule_updated_on='mdi:update';status_today='mdi:calendar-today';status_tomorrow='mdi:calendar';electricity='mdi:transmission-tower'}
+    $noon = '2026-12-30T12:00:00Z' # 14:00 in Kyiv, during an outage that ends at 18:00
+    function Get-Schedule([hashtable]$change = @{}, [object[]]$extra = @(), $slot = $null) {
+        $values = @{electricity='outage';next_planned_outage='2026-12-31T08:00:00+00:00';next_probable_outage='2026-12-30T13:00:00+00:00'
+            next_connectivity='2026-12-30T16:00:00+00:00';schedule_updated_on='2026-12-30T09:00:00+00:00'
+            status_today='schedule_applies';status_tomorrow='waiting_for_schedule'}
+        foreach ($key in $change.Keys) { $values[$key] = $change[$key] }
+        # IDs in another language: only the icons identify the sensors.
+        $n = 0
+        $rows = @(foreach ($key in ($values.Keys | Sort-Object)) { $n++; ,@("sensor.beispiel_$n",$values[$key],$icons[$key]) }) +
+            @(,@('calendar.beispiel_1','off','mdi:calendar')) + @(,@('calendar.beispiel_status_today','on','mdi:calendar-today')) + $extra
+        ConvertTo-Json @{state=$values.electricity;end=$slot;sensors=$rows} -Depth 5 -Compress
+    }
+    $base = '"runtime":["2","h"],"battery":["500","W"]'
+    function Get-Planned([string]$at, $schedule, [string]$fields = $base, [bool]$gridOn = $false, $fixed = 64800) {
+        $now = Get-Epoch $at
+        $target = if ($null -eq $fixed) { 'null' } else { $now + $fixed }
+        $option = if ($null -eq $schedule) { '' } else { ',"schedule":' + $schedule }
+        $adviceType::Evaluate('{"now":' + $now + ',"raw":"","target":' + $target + ',' + $fields + $option + '}', $gridOn)
+    }
+    function Assert-Scheduled([string]$at, $schedule, [string]$end, [string]$length, [string]$label) {
+        $a = Get-Planned $at $schedule
+        $from = Get-Epoch $at
+        $to = Get-Epoch $end
+        $when = Get-When $to $from
+        $clock = if ($to - $from -ge 86400) { $when } else { Get-Clock $to }
+        Assert-TrayResult ($a.HasTarget -and $a.Menu.StartsWith("Until scheduled return ${clock}: ") -and
+            $a.Detail.Contains("Target: ${when}, $length away.`nSource: outage schedule. Power may return earlier or later.") -and
+            -not $a.Detail.Contains('fixed time')) "scheduled target: $label"
+    }
+    # Everything except the source must equal the advice without the option. Texts without a target line gain one.
+    function Assert-Fixed([string]$at, $schedule, [string]$reason, [string]$label, [string]$fields = $base, [bool]$gridOn = $false) {
+        $a = Get-Planned $at $schedule $fields $gridOn
+        $b = Get-Planned $at $null $fields $gridOn
+        $line = "`nSource: fixed time. $reason"
+        $rest = $a.Detail.Replace($line,'')
+        if (-not $b.Detail.Contains("`nTarget: ")) { $rest = $rest -replace "`nTarget: [^`n]+ 18h 00m away\.$",'' }
+        Assert-TrayResult ($b.HasTarget -and -not $b.Detail.Contains('Source') -and $a.Detail.Contains("away.$line") -and
+            $rest -ceq $b.Detail -and
+            $a.Menu -ceq $b.Menu -and $a.Headline -ceq $b.Headline -and $a.Hint -ceq $b.Hint) "fixed target: $label"
+    }
+    $six = Get-Clock (Get-Epoch '2026-12-30T16:00:00Z')
+    $a = Get-Planned $noon (Get-Schedule)
+    Assert-TrayResult ($a.Menu -ceq "Until scheduled return ${six}: cut 250 W" -and $a.Hint -ceq "cut 250 W, due $six" -and
+        $a.Headline -ceq "Cut about 250 W to last until the scheduled return at $six" -and
+        $a.Detail.Contains("4h 00m away.`nSource: outage schedule. Power may return earlier or later.`nKeep the average load below 250 W. Now 500 W.")) 'advice until the scheduled return'
+    $a = Get-Planned $noon $null
+    $clock = Get-Clock ((Get-Epoch $noon) + 64800)
+    Assert-TrayResult ($a.Menu -ceq "Until ${clock}: cut 450 W" -and $a.Hint -ceq "cut 450 W for $clock") 'same outage without the option'
+    Assert-Scheduled $noon (Get-Schedule) '2026-12-30T16:00:00Z' '4h 00m' 'sensors found by icon'
+    Assert-Scheduled $noon (Get-Schedule @{next_connectivity='2026-12-30T18:30:00+02:00'}) '2026-12-30T16:30:00Z' '4h 30m' 'time with an offset'
+
+    $off = 'The outage schedule is unavailable. Check the Yasno Outages sensors.'
+    Assert-Fixed $noon (Get-Schedule) 'The outage schedule is used only while the grid is off.' 'grid on' '"runtime":["2","h"],"house":["500","W"]' $true
+    Assert-Fixed $noon (Get-Schedule @{status_today='emergency_shutdowns'}) 'Emergency shutdowns suspend the outage schedule.' 'emergency shutdowns'
+    Assert-Fixed $noon (Get-Schedule @{status_today='waiting_for_schedule'}) "Today's outage schedule is not published yet." 'not published'
+    Assert-Fixed $noon (Get-Schedule @{status_today='unknown'}) "The status of today's outage schedule is unknown." 'unknown status'
+    Assert-Fixed $noon (Get-Schedule @{status_today='no_outages'}) 'No outage is scheduled now.' 'no outages today'
+    Assert-Fixed $noon (Get-Schedule @{status_today='unavailable'}) $off 'status unavailable'
+    Assert-Fixed $noon (Get-Schedule @{electricity='unavailable'}) $off 'electricity unavailable'
+    foreach ($bad in @('null','{}','[]','"text"','5','{"state":"outage","sensors":null}','{"state":"unknown","sensors":[]}',
+        '{"state":["outage"],"sensors":[["sensor.x_status_today","schedule_applies",null]]}',
+        '{"state":"outage","sensors":[null,"x",[],["sensor.x_status_today"],[1,2,3],{"a":1}]}')) {
+        Assert-Fixed $noon $bad $off "malformed schedule $bad"
+    }
+    foreach ($bad in @('unknown','unavailable','','18:00','2026-12-30T16:00:00','2026-12-30','2026-12-30T25:00:00+00:00','1798646400','NaN')) {
+        Assert-Fixed $noon (Get-Schedule @{next_connectivity=$bad}) 'The outage schedule has no return time.' "return time '$bad'"
+    }
+
+    # Outside a scheduled outage both times describe the next one.
+    $next = @{electricity='normal';next_planned_outage='2026-12-30T14:00:00+00:00';next_connectivity='2026-12-30T18:00:00+00:00'}
+    Assert-Fixed $noon (Get-Schedule $next) 'No outage is scheduled now.' 'unplanned outage before the next scheduled one'
+    Assert-Fixed '2026-12-30T13:59:59Z' (Get-Schedule $next) 'No outage is scheduled now.' 'one second before the scheduled start'
+    Assert-Scheduled '2026-12-30T14:00:00Z' (Get-Schedule $next) '2026-12-30T18:00:00Z' '4h 00m' 'outage began before the sensors refreshed'
+    Assert-Fixed '2026-12-30T18:00:00Z' (Get-Schedule $next) 'The scheduled return time has passed.' 'power is late with old sensors'
+    Assert-Fixed $noon (Get-Schedule @{electricity='normal';next_planned_outage='unknown'}) 'No outage is scheduled now.' 'no scheduled start'
+    Assert-Fixed $noon (Get-Schedule @{electricity='normal';next_planned_outage='2026-12-30T11:00:00+00:00';next_connectivity='2026-12-30T10:00:00+00:00'}) 'No outage is scheduled now.' 'end before the start'
+    Assert-Fixed '2026-12-30T16:00:00Z' (Get-Schedule) 'The scheduled return time has passed.' 'power is late'
+    Assert-Scheduled '2026-12-30T15:59:00Z' (Get-Schedule) '2026-12-30T16:00:00Z' '1m' 'last minute'
+
+    # Yasno publishes each Kyiv day separately. Midnight is 22:00 UTC in winter and 21:00 UTC in summer.
+    $edge = 'The scheduled outage reaches midnight and tomorrow''s schedule is not confirmed.'
+    $over = 'The scheduled outage continues into a day without a confirmed schedule.'
+    $night = '2026-12-30T20:00:00Z'
+    foreach ($status in @('waiting_for_schedule','emergency_shutdowns','unknown','unavailable')) {
+        Assert-Fixed $night (Get-Schedule @{next_connectivity='2026-12-30T22:00:00+00:00';status_tomorrow=$status}) $edge "until midnight, tomorrow $status"
+        Assert-Fixed $night (Get-Schedule @{next_connectivity='2026-12-31T00:00:00+00:00';status_tomorrow=$status}) $over "past midnight, tomorrow $status"
+    }
+    foreach ($status in @('schedule_applies','no_outages')) {
+        Assert-Scheduled $night (Get-Schedule @{next_connectivity='2026-12-30T22:00:00+00:00';status_tomorrow=$status}) '2026-12-30T22:00:00Z' '2h 00m' "until midnight, tomorrow $status"
+    }
+    Assert-Scheduled $night (Get-Schedule @{next_connectivity='2026-12-31T00:00:00+00:00';status_tomorrow='schedule_applies'}) '2026-12-31T00:00:00Z' '4h 00m' 'across midnight'
+    Assert-Fixed $night (Get-Schedule @{next_connectivity='2026-12-31T00:00:00+00:00';status_tomorrow='no_outages'}) $over 'past midnight into a day without outages'
+    Assert-Scheduled $night (Get-Schedule @{next_connectivity='2026-12-30T21:59:00+00:00'}) '2026-12-30T21:59:00Z' '1h 59m' 'one minute before midnight'
+    Assert-Scheduled '2026-12-30T22:30:00Z' (Get-Schedule @{next_connectivity='2026-12-31T00:00:00+00:00'}) '2026-12-31T00:00:00Z' '1h 30m' 'after midnight'
+    # Just after midnight "today" may still be yesterday, so its status proves nothing. event_end shows how old the slot is.
+    $stale = 'The outage schedule may still describe yesterday.'
+    foreach ($status in @('waiting_for_schedule','emergency_shutdowns','no_outages','unknown','unavailable')) {
+        $late = @{next_connectivity='2026-12-31T00:00:00+00:00';status_tomorrow=$status}
+        Assert-Fixed '2026-12-30T22:00:00Z' (Get-Schedule $late) $stale "00:00, tomorrow $status"
+        Assert-Fixed '2026-12-30T22:05:00Z' (Get-Schedule $late) $stale "00:05, tomorrow $status"
+        Assert-Fixed '2026-12-30T22:29:59Z' (Get-Schedule $late @() '2026-12-31T02:00:00+02:00') $stale "00:29, tomorrow $status"
+        Assert-Scheduled '2026-12-30T22:30:00Z' (Get-Schedule $late @() '2026-12-31T02:00:00+02:00') '2026-12-31T00:00:00Z' '1h 30m' "00:30, tomorrow $status"
+        Assert-Fixed '2026-12-30T23:10:00Z' (Get-Schedule $late @() '2026-12-31T00:00:00+02:00') $stale "01:10 with yesterday's slot, tomorrow $status"
+    }
+    $late = @{next_connectivity='2026-12-31T00:00:00+00:00';status_tomorrow='schedule_applies'}
+    foreach ($slot in @($null,'2026-12-31T00:00:00+02:00')) {
+        Assert-Scheduled '2026-12-30T22:05:00Z' (Get-Schedule $late @() $slot) '2026-12-31T00:00:00Z' '1h 55m' "00:05, both days apply, slot '$slot'"
+    }
+    $late = @{next_connectivity='2026-12-31T04:00:00+00:00'}
+    Assert-Scheduled '2026-12-31T03:00:00Z' (Get-Schedule $late @() '2026-12-31T04:00:00+02:00') '2026-12-31T04:00:00Z' '1h 00m' 'slot that ended today'
+    Assert-Scheduled '2026-12-31T03:00:00Z' (Get-Schedule $late) '2026-12-31T04:00:00Z' '1h 00m' 'no current slot'
+    # A broken date must not lose the advice for the fixed time.
+    foreach ($bad in @('0001-01-01T00:00:00Z','0001-01-01T00:00:00+02:00','1999-12-31T23:59:59Z','2101-01-01T00:00:00Z','9999-12-31T23:59:59Z','unknown','',5)) {
+        Assert-Fixed '2026-12-31T03:00:00Z' (Get-Schedule $late @() $bad) $off "current slot ends at '$bad'"
+    }
+    foreach ($bad in @('0001-01-01T00:00:00Z','9999-12-31T23:59:59Z')) {
+        Assert-Fixed $noon (Get-Schedule @{next_connectivity=$bad;status_tomorrow='schedule_applies'}) 'The outage schedule has no return time.' "return at $bad"
+        Assert-Fixed $noon (Get-Schedule @{electricity='normal';next_planned_outage=$bad}) 'No outage is scheduled now.' "scheduled start at $bad"
+    }
+    # Until the days have turned, a confirmed "tomorrow" may be today. It does not confirm the next midnight.
+    foreach ($status in @('schedule_applies','no_outages')) {
+        $late = @{next_connectivity='2026-12-31T22:00:00+00:00';status_tomorrow=$status}
+        Assert-Fixed '2026-12-30T22:05:00Z' (Get-Schedule $late) $edge "00:05 until the next midnight, tomorrow $status"
+        Assert-Fixed '2026-12-30T22:29:59Z' (Get-Schedule $late @() '2027-01-01T00:00:00+02:00') $edge "00:29 until the next midnight, tomorrow $status"
+        Assert-Fixed '2026-12-31T01:10:00Z' (Get-Schedule $late @() '2026-12-31T00:00:00+02:00') $edge "03:10 with yesterday's slot until the next midnight, tomorrow $status"
+        Assert-Scheduled '2026-12-30T22:30:00Z' (Get-Schedule $late @() '2027-01-01T00:00:00+02:00') '2026-12-31T22:00:00Z' '23h 30m' "00:30 until the next midnight, tomorrow $status"
+    }
+    $late = @{next_connectivity='2026-12-31T21:59:00+00:00';status_tomorrow='schedule_applies'}
+    Assert-Scheduled '2026-12-30T22:05:00Z' (Get-Schedule $late) '2026-12-31T21:59:00Z' '23h 54m' '00:05 until one minute before the next midnight'
+    Assert-Fixed '2026-10-24T21:05:00Z' (Get-Schedule @{next_connectivity='2026-10-25T22:00:00+00:00';status_tomorrow='schedule_applies'}) $edge '00:05 until the end of a day with 25 hours'
+    Assert-Fixed '2026-07-10T21:05:00Z' (Get-Schedule @{next_connectivity='2026-07-10T23:00:00+00:00'}) $stale '00:05 in summer'
+    Assert-Fixed '2026-03-29T01:30:00Z' (Get-Schedule @{next_connectivity='2026-03-29T03:00:00+00:00'} @() '2026-03-29T00:00:00+02:00') $stale "yesterday's slot after the clocks go forward"
+    Assert-Fixed '2026-10-25T02:00:00Z' (Get-Schedule @{next_connectivity='2026-10-25T04:00:00+00:00'} @() '2026-10-25T00:00:00+03:00') $stale "yesterday's slot after the clocks go back"
+    Assert-Scheduled $noon (Get-Schedule @{next_connectivity='2026-12-31T20:00:00+00:00';status_tomorrow='schedule_applies'}) '2026-12-31T20:00:00Z' '32h 00m' 'most of two days'
+    Assert-Fixed $noon (Get-Schedule @{next_connectivity='2027-01-01T00:00:00+00:00';status_tomorrow='schedule_applies'}) $over 'beyond the published days'
+    Assert-Fixed '2026-07-10T18:00:00Z' (Get-Schedule @{next_connectivity='2026-07-10T21:00:00+00:00'}) $edge 'until midnight in summer'
+    Assert-Scheduled '2026-07-10T21:30:00Z' (Get-Schedule @{next_connectivity='2026-07-10T23:00:00+00:00'}) '2026-07-10T23:00:00Z' '1h 30m' 'after midnight in summer'
+    # Kyiv clocks go forward at 01:00 UTC on 29 March and back at 01:00 UTC on 25 October 2026.
+    Assert-Scheduled '2026-03-28T21:00:00Z' (Get-Schedule @{next_connectivity='2026-03-29T05:00:00+03:00';status_tomorrow='schedule_applies'}) '2026-03-29T02:00:00Z' '5h 00m' 'night with 23 hours in the day'
+    Assert-Fixed '2026-03-28T21:00:00Z' (Get-Schedule @{next_connectivity='2026-03-28T22:00:00+00:00'}) $edge 'midnight before the clocks go forward'
+    Assert-Fixed '2026-03-29T18:00:00Z' (Get-Schedule @{next_connectivity='2026-03-29T21:00:00+00:00'}) $edge 'midnight after the clocks go forward'
+    Assert-Scheduled '2026-10-24T20:00:00Z' (Get-Schedule @{next_connectivity='2026-10-25T05:00:00+02:00';status_tomorrow='schedule_applies'}) '2026-10-25T03:00:00Z' '7h 00m' 'night with 25 hours in the day'
+    Assert-Scheduled '2026-10-25T18:00:00Z' (Get-Schedule @{next_connectivity='2026-10-25T21:00:00+00:00'}) '2026-10-25T21:00:00Z' '3h 00m' '23:00 after the clocks go back'
+    Assert-Fixed '2026-10-25T18:00:00Z' (Get-Schedule @{next_connectivity='2026-10-25T22:00:00+00:00'}) $edge 'midnight after the clocks go back'
+
+    # Nothing confirms the day after tomorrow, so the midnight that closes tomorrow is not a known return.
+    foreach ($at in @($noon,'2026-12-30T21:30:00Z')) {
+        Assert-Fixed $at (Get-Schedule @{next_connectivity='2026-12-31T22:00:00+00:00';status_tomorrow='schedule_applies'}) $over "until the end of tomorrow from $at"
+        Assert-Scheduled $at (Get-Schedule @{next_connectivity='2026-12-31T21:59:00+00:00';status_tomorrow='schedule_applies'}) '2026-12-31T21:59:00Z' $(if ($at -eq $noon) { '33h 59m' } else { '24h 29m' }) "until one minute before the end of tomorrow from $at"
+    }
+
+    # A return 24 hours or more away names its day.
+    $applies = @{next_connectivity='2026-12-31T20:00:00+00:00';status_tomorrow='schedule_applies'}
+    $to = Get-Epoch '2026-12-31T20:00:00Z'
+    $when = Get-When $to (Get-Epoch $noon)
+    $a = Get-Planned $noon (Get-Schedule $applies) '"runtime":["16","h"],"battery":["500","W"]'
+    Assert-TrayResult ($a.Menu -ceq "Until scheduled return ${when}: cut 250 W" -and $a.Hint -ceq "cut 250 W, due $when" -and
+        $a.Headline -ceq "Cut about 250 W to last until the scheduled return $when" -and
+        $a.Detail.Contains("Target: $when, 32h 00m away.")) 'name the day of a distant return'
+    $a = Get-Planned $noon (Get-Schedule $applies) '"runtime":["0","h"],"battery":["500","W"]'
+    Assert-TrayResult ($a.Headline -ceq "The scheduled return $when is out of reach on battery alone") 'name the day when out of reach'
+    $a = Get-Planned '2026-12-30T20:00:00Z' (Get-Schedule $applies) '"runtime":["12","h"],"battery":["500","W"]'
+    $when = Get-When $to ($to - 86400)
+    Assert-TrayResult ($a.Hint -ceq "cut 250 W, due $when") 'name the day at exactly 24 hours'
+    $a = Get-Planned '2026-12-30T20:00:01Z' (Get-Schedule $applies) '"runtime":["12","h"],"battery":["500","W"]'
+    Assert-TrayResult ($a.Hint -ceq "cut 250 W, due $(Get-Clock $to)") 'clock time below 24 hours'
+
+    # A changed outage group leaves unavailable sensors on the device. Two live candidates are ambiguous.
+    $old = @(foreach ($key in $icons.Keys) { ,@("sensor.former_$key",'unavailable',$icons[$key]) })
+    Assert-Scheduled $noon (Get-Schedule @{} $old) '2026-12-30T16:00:00Z' '4h 00m' 'ignore sensors of a former group'
+    Assert-Fixed $noon (Get-Schedule @{} @(,@('sensor.other','schedule_applies','mdi:calendar-today'))) $off 'two status sensors'
+    Assert-Fixed $noon (Get-Schedule @{} @(,@('sensor.other','2026-12-30T17:00:00+00:00','mdi:calendar-check'))) 'The outage schedule has no return time.' 'two return times'
+    $custom = '{"state":"outage","sensors":[["sensor.demo_status_today","schedule_applies","mdi:star"],["sensor.demo_next_connectivity","2026-12-30T16:00:00+00:00",null]]}'
+    Assert-Scheduled $noon $custom '2026-12-30T16:00:00Z' '4h 00m' 'changed icons with the usual IDs'
+
+    # The schedule works without a fixed time. Otherwise the message explains both.
+    $a = Get-Planned $noon (Get-Schedule) $base $false $null
+    Assert-TrayResult ($a.HasTarget -and $a.Menu -ceq "Until scheduled return ${six}: cut 250 W") 'schedule without a fixed target'
+    $a = Get-Planned $noon (Get-Schedule @{status_today='emergency_shutdowns'}) $base $false $null
+    Assert-TrayResult (-not $a.HasTarget -and $a.Menu -ceq 'Autonomy target' -and $a.Hint -eq '' -and
+        $a.Detail.EndsWith("in Settings.`nEmergency shutdowns suspend the outage schedule.")) 'no target of either kind'
+    foreach ($case in @(
+        @('"runtime":["0","h"],"battery":["500","W"]','out of reach',"The scheduled return at $six is out of reach on battery alone",''),
+        @('"runtime":["2","h"]','cut load by 50%',"Cut the load by about 50% to last until the scheduled return at $six","cut 50%, due $six"),
+        @('"runtime":["2","h"],"battery":["250","W"],"energy":["2","kWh"]','stay below 500 W',"Keep the load below 500 W to last until the scheduled return at $six","max 500 W, due $six"),
+        @('"runtime":["2","h"],"battery":["500","W"],"house":["900","W"]','cut at least 250 W',"Cut at least 250 W to last until the scheduled return at $six",''),
+        @('"runtime":["4.1","h"]','just enough',"Just enough battery until the scheduled return at $six",''),
+        @('"runtime":["6","h"]','on track',"Enough battery until the scheduled return at $six",''),
+        @('"runtime":null','no estimate',"No estimate until the scheduled return at $six",''),
+        @('"battery":["-300","W"]','battery not discharging','The battery is not discharging','')
+    )) {
+        $a = Get-Planned $noon (Get-Schedule) $case[0]
+        Assert-TrayResult ($a.Menu -ceq "Until scheduled return ${six}: $($case[1])" -and $a.Headline -ceq $case[2] -and $a.Hint -ceq $case[3] -and
+            $a.Detail.Contains('Source: outage schedule.')) "name the schedule: $($case[1])"
+        Assert-Fixed $noon (Get-Schedule @{status_today='waiting_for_schedule'}) "Today's outage schedule is not published yet." $case[1] $case[0]
+    }
+
+    $formType = $assembly.GetType('SettingsForm',$true)
+    $discover = ($formType.GetField('DiscoverQuery',$static).GetRawConstantValue() | ConvertFrom-Json).template
+    Assert-TrayResult ($discover.Contains("join('|') }}#{% for e in integration_entities('yasno_outages')")) 'entity list request'
+    $ids = $formType.GetMethod('ParseIds',$static).Invoke($null,[object[]]@("sensor.demo_electricity|bad id|sensor.x') }}|calendar.demo|"))
+    Assert-TrayResult (($ids -join ',') -ceq 'sensor.demo_electricity,calendar.demo') 'accept only entity IDs from Home Assistant'
+
     $params[0] = 'off|52|6|||Off since 21:10'.Split('|')
     $params[1] = 'off'
     $params[2] = 52
@@ -296,6 +538,14 @@ try {
     $short = $adviceType::Tooltip($value,'cut 200 W for 08:00')
     Assert-TrayResult ($short.EndsWith('6h 00m left ' + [char]0xB7 + ' cut 200 W for 08:00') -and
         $short.StartsWith('GRID OFF since 21:10') -and $short.Length -le 63) 'action in the outage tooltip'
+    foreach ($hint in @('cut 250 W, due 18:00','cut 1.5 kW, due 18:00')) {
+        $short = $adviceType::Tooltip($value,$hint)
+        Assert-TrayResult ($short.EndsWith('6h 00m left ' + [char]0xB7 + ' ' + $hint) -and $short.Length -le 63) "scheduled action in the outage tooltip: $hint"
+    }
+    $dot = ' ' + [char]0xB7 + ' '
+    Assert-TrayResult ($adviceType::Tooltip($value,'cut 250 W, due tomorrow 18:00') -ceq $value -and
+        $adviceType::Tooltip("GRID OFF${dot}52%`n6h 00m left${dot}tomorrow 04:00",'cut 250 W, due tomorrow 18:00') -ceq
+            "GRID OFF${dot}52%`n6h 00m left${dot}cut 250 W, due tomorrow 18:00") 'keep the tooltip limit when the hint names the day'
     Assert-TrayResult ($adviceType::Tooltip($value,'') -eq $value -and
         $adviceType::Tooltip($value,('x' * 40)) -eq $value -and
         $adviceType::Tooltip('Grid on','cut 200 W for 08:00') -eq 'Grid on') 'keep the usual tooltip otherwise'
@@ -317,7 +567,6 @@ try {
         Assert-TrayResult ($process.ExitCode -eq 0 -and $image.Width -gt 500 -and $image.Height -gt 450) 'settings form'
     } finally { $image.Dispose() }
     # The settings window fits a 1366x768 screen with a taskbar, and scrolls only vertically on a smaller one.
-    $formType = $assembly.GetType('SettingsForm',$true)
     $fit = $formType.GetMethod('FitScreen',[Reflection.BindingFlags]'Instance,NonPublic')
     foreach ($height in @(728,560)) {
         $window = [Activator]::CreateInstance($formType,[object[]]@($config,[Activator]::CreateInstance($planType),$true))

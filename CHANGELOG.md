@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.8.0
+
+- During an outage, optionally aim for the scheduled return of power from the Yasno Outages integration instead of the fixed time. Choose its Electricity sensor in **Settings**. The option is off by default.
+- Keep the fixed time when the schedule is suspended, not published, past, unavailable or does not cover the outage. The tooltip, menu and window show which target is in use, and the window gives the reason.
+- Read the schedule in the existing second request. Without the option, polling requests and advice are the same as in v0.7.0.
+- Remove the heading inside the settings window so that it still fits a 768 px high screen.
+
+[Compare with v0.7.0](https://github.com/artemiuss/ha-battery-tray/compare/v0.7.0...v0.8.0)
+
 ## v0.7.0
 
 - Set an optional target time, such as 08:00, and see whether the battery should last until then. An existing time-only `input_datetime.grid_autonomy_target` helper is used automatically.

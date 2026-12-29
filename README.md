@@ -59,6 +59,7 @@ If Home Assistant has a time-only helper named **input_datetime.grid_autonomy_ta
 | Setting | Value |
 |---|---|
 | Target time or helper | `HH:MM`, a time-only `input_datetime` helper or a `time` entity |
+| Yasno Outages sensor | Optional. The **Electricity** sensor of your address. See [outage schedule](#outage-schedule) |
 | House load | Current house consumption in W or kW |
 | Usable energy | Energy left above the cutoff, in Wh or kWh. Do not use the total battery capacity |
 | Noncritical loads | Up to 20 power sensors in W or kW, separated by commas |
@@ -73,6 +74,35 @@ With the grid on, the menu and window describe what would happen if the grid fai
 
 ![Autonomy target window with simulated readings](docs/autonomy.png)
 
+### Outage schedule
+
+If you use the [Yasno Outages](https://github.com/denysdovhan/ha-yasno-outages) integration, BatteryTray can aim for the scheduled return of power instead of the fixed time. This is off by default.
+
+Open **Settings**, select **Test connection** and choose the **Electricity** sensor of your address under **Yasno Outages sensor**. BatteryTray finds the other schedule sensors on the same device, so keep them enabled. Clear the field to turn this off. If you leave the target time empty, only the schedule is used.
+
+The schedule is used only during an outage that it covers. The fixed time stays in use in all other cases:
+
+- The grid is on, or no outage is scheduled now.
+- Emergency shutdowns suspend the schedule, or today's schedule is not published yet.
+- The scheduled return time has passed.
+- The outage reaches or passes midnight in Kyiv and the schedule for the next day is not confirmed.
+- Tomorrow's schedule is not confirmed and the sensors may still describe yesterday. This covers the first 30 minutes after midnight in Kyiv, when an outage that lasts until the next midnight is not confirmed either.
+- A schedule sensor is missing or unavailable.
+
+With this option on, you can see which target is in use:
+
+| Place | Schedule | Fixed time |
+|---|---|---|
+| Tooltip | `cut 200 W, due 18:00` | `cut 200 W for 08:00` |
+| Menu | `Until scheduled return 18:00: cut 200 W` | `Until 08:00: cut 200 W` |
+| Window | `Source: outage schedule.` | `Source: fixed time.` and the reason |
+
+If the scheduled return is 24 hours or more away, its day is shown too, for example `Until scheduled return tomorrow 22:00`.
+
+A schedule is not a promise. Power may return earlier, later or not at all as planned. The integration refreshes every 15 minutes by default, so changes appear with a delay. If Yasno cannot be reached, the integration keeps its last schedule and BatteryTray cannot detect that. If this lasts past midnight in Kyiv, yesterday's status can be taken for today's and the scheduled time may be wrong.
+
+### Calculation
+
 How the numbers are calculated:
 
 - The **runtime** sensor is compared with the time left until the target. Without a usable runtime, usable energy divided by the load is used instead. That estimate ignores conversion losses.
@@ -83,9 +113,9 @@ How the numbers are calculated:
 
 List only loads you are comfortable switching off yourself, and only ones powered by the inverter. Avoid listing both a circuit and a device on it, because their savings would be counted twice. BatteryTray names only loads from your list and never guesses which are critical.
 
-An unavailable reading or unexpected unit gives **no estimate**. A power sensor without a unit is read as watts and a runtime without a unit as hours. Energy must have a unit. The optional readings use a second read-only template request, so a problem with them does not affect the icon. If there is no target or that request fails, BatteryTray tries again after a minute.
+An unavailable reading or unexpected unit gives **no estimate**. A power sensor without a unit is read as watts and a runtime without a unit as hours. Energy must have a unit. The optional readings and the schedule use a second read-only template request, so a problem with them does not affect the icon. If there is no target or that request fails, BatteryTray tries again after a minute.
 
-These options are stored in **%LOCALAPPDATA%\BatteryTray\autonomy.ini**. The file contains entity IDs and the time, never the token.
+These options are stored in **%LOCALAPPDATA%\BatteryTray\autonomy.ini**. The file contains entity IDs and the time, never the token. The ID of a Yasno Outages sensor can include your address, so remove it before you share the file or a screenshot.
 
 ## Build and reproduce the preview
 
@@ -105,7 +135,7 @@ To uninstall, exit the app, remove the shortcut and program folder, revoke its t
 
 ## Upgrade and rollback
 
-Version 0.7 needs no migration. Older versions ignore **autonomy.ini**, so you can go back without changing your settings.
+Versions 0.7 and 0.8 need no migration, and you can go back without changing your settings. Versions before 0.7 ignore **autonomy.ini**. Version 0.7.0 ignores the Yasno Outages sensor and removes it when you save settings.
 
 Since version 0.6, the app only reuses legacy **token.dat** with the original default server. If you use a custom **url.txt**, verify the address and enter your token once in Settings. Saving binds the server and token in the protected profile. Existing **profile.dat** files take precedence. Keep all legacy files private.
 
@@ -113,7 +143,7 @@ Exit BatteryTray. Keep a copy of the old executable and leave `settings.ini` and
 
 ## Verification
 
-CI checks encrypted profile replacement, server changes, settings window rendering, settings parsing, tooltip day changes, autonomy advice and unit conversion, invalid readings, DPI-sized icons and preview rendering. See [local test instructions](CONTRIBUTING.md) and [private security reporting](SECURITY.md).
+CI checks encrypted profile replacement, server changes, settings window rendering, settings parsing, tooltip day changes, autonomy advice, outage schedule rules and unit conversion, invalid readings, DPI-sized icons and preview rendering. See [local test instructions](CONTRIBUTING.md) and [private security reporting](SECURITY.md).
 
 ## Home Assistant Power
 

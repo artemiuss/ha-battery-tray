@@ -19,6 +19,7 @@ using System.Net.Http;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
@@ -26,8 +27,8 @@ using System.Windows.Forms;
 
 [assembly: AssemblyTitle("Inverter Battery Tray")]
 [assembly: AssemblyProduct("Inverter Battery Tray")]
-[assembly: AssemblyVersion("0.7.0.0")]
-[assembly: AssemblyFileVersion("0.7.0.0")]
+[assembly: AssemblyVersion("0.8.0.0")]
+[assembly: AssemblyFileVersion("0.8.0.0")]
 
 static class Native
 {
@@ -219,9 +220,90 @@ sealed class Advice
             : (watts / 1000).ToString("0.0", CultureInfo.InvariantCulture) + " kW";
     }
 
+    static readonly DateTime Epoch = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+
     static DateTime Local(double epoch)
     {
-        return new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddSeconds(epoch).ToLocalTime();
+        return Epoch.AddSeconds(epoch).ToLocalTime();
+    }
+
+    // Yasno publishes each Kyiv day separately, whatever time zones Windows and Home Assistant use.
+    static DateTime KyivDay(double epoch)
+    {
+        return TimeZoneInfo.ConvertTimeFromUtc(Epoch.AddSeconds(epoch),
+            TimeZoneInfo.FindSystemTimeZoneById("FLE Standard Time")).Date;
+    }
+
+    static double? Timestamp(string text)
+    {
+        DateTimeOffset time;
+        if (text == null || !Regex.IsMatch(text, @"^[0-9-]{10}T[0-9:.]{8,16}(Z|[+-][0-9]{2}:[0-9]{2})\z") ||
+            !DateTimeOffset.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.None, out time) ||
+            time.UtcDateTime.Year < 2000 || time.UtcDateTime.Year > 2100) return null; // Date arithmetic must stay in range.
+        return (time.UtcDateTime - Epoch).TotalSeconds;
+    }
+
+    // Rows are [entity ID, state, icon]. Templates cannot read translation keys, so recognize a sensor by the
+    // integration's icon or by the usual end of its ID. A changed outage group leaves unavailable duplicates.
+    static string Sensor(IList rows, string key, string icon)
+    {
+        string found = null;
+        foreach (object raw in rows)
+        {
+            var row = raw as IList;
+            if (row == null || row.Count < 3) continue;
+            string id = row[0] as string ?? "", state = row[1] as string ?? "";
+            // The device also has calendars.
+            if (!id.StartsWith("sensor.", StringComparison.Ordinal) || state == "" || state == "unavailable" ||
+                (row[2] as string != icon && !id.EndsWith("_" + key, StringComparison.Ordinal))) continue;
+            if (found != null) return null; // Two candidates: do not guess.
+            found = state;
+        }
+        return found;
+    }
+
+    // The end of the scheduled outage that covers this moment, or null and the reason to keep the fixed time.
+    static double? ScheduledReturn(object raw, double now, out string reason)
+    {
+        var data = raw as IDictionary<string, object>;
+        IList rows = data == null ? null : Get(data, "sensors") as IList;
+        string electricity = data == null ? null : Get(data, "state") as string;
+        object current = data == null ? null : Get(data, "end"); // End of the current slot. Null outside the schedule.
+        double? slot = Timestamp(current as string);
+        string today = rows == null ? null : Sensor(rows, "status_today", "mdi:calendar-today");
+        reason = "";
+        if (String.IsNullOrEmpty(electricity) || electricity == "unavailable" || today == null ||
+            (current != null && slot == null))
+            reason = "The outage schedule is unavailable. Check the Yasno Outages sensors.";
+        else if (today == "emergency_shutdowns") reason = "Emergency shutdowns suspend the outage schedule.";
+        else if (today == "waiting_for_schedule") reason = "Today's outage schedule is not published yet.";
+        else if (today != "schedule_applies" && today != "no_outages") reason = "The status of today's outage schedule is unknown.";
+        if (reason != "") return null;
+
+        // Outside a scheduled outage both times describe the next one. The sensors refresh every
+        // few minutes, so also accept an outage that has just begun.
+        double? start = Timestamp(Sensor(rows, "next_planned_outage", "mdi:calendar-remove"));
+        double? end = Timestamp(Sensor(rows, "next_connectivity", "mdi:calendar-check"));
+        if (today != "schedule_applies" || !(electricity == "outage" || (start <= now && start < end)))
+            reason = "No outage is scheduled now.";
+        else if (end == null) reason = "The outage schedule has no return time.";
+        else if (end <= now) reason = "The scheduled return time has passed.";
+        if (reason != "") return null;
+
+        string tomorrow = Sensor(rows, "status_tomorrow", "mdi:calendar");
+        DateTime day = KyivDay(now), last = KyivDay(end.Value - 1);
+        bool applies = tomorrow == "schedule_applies";
+        // After midnight the statuses can describe yesterday and today until Yasno and the sensors move on.
+        // No sensor gives their date, so wait half an hour, or longer while the current slot is yesterday's.
+        bool turning = KyivDay(now - 1800) != day || (slot <= now && KyivDay(slot.Value - 1) != day);
+        // Until then even a confirmed "tomorrow" may be the day that has just begun, not the one after it.
+        if (last == day && KyivDay(end.Value) != day && (turning || (!applies && tomorrow != "no_outages")))
+            reason = "The scheduled outage reaches midnight and tomorrow's schedule is not confirmed.";
+        else if (turning && !applies)
+            reason = "The outage schedule may still describe yesterday.";
+        else if (KyivDay(end.Value) > day.AddDays(1) || (last != day && !applies))
+            reason = "The scheduled outage continues into a day without a confirmed schedule.";
+        return reason == "" ? end : null;
     }
 
     static string When(DateTime time, DateTime now)
@@ -284,14 +366,14 @@ sealed class Advice
         return text;
     }
 
-    static Advice Create(bool gridOn, string clock, string menu, string headline, string detail, string hint)
+    static Advice Create(bool gridOn, string lead, string tail, string menu, string headline, string detail, string hint)
     {
         return new Advice {
             HasTarget = true,
-            Menu = (gridOn ? "If the grid fails, until " : "Until ") + clock + ": " + menu,
+            Menu = lead + ": " + menu,
             Headline = gridOn ? "If the grid failed now: " + Char.ToLowerInvariant(headline[0]) + headline.Substring(1) : headline,
             Detail = detail,
-            Hint = gridOn || hint == "" ? "" : hint + " for " + clock
+            Hint = gridOn || hint == "" ? "" : hint + tail
         };
     }
 
@@ -300,21 +382,36 @@ sealed class Advice
         var data = new JavaScriptSerializer().DeserializeObject(json) as IDictionary<string, object>;
         double? now = data == null ? null : Number(Get(data, "now"));
         if (now == null) throw new FormatException("Unexpected autonomy response.");
-        double? target = Number(Get(data, "target"));
+        double? target = Number(Get(data, "target")), scheduled = null;
+        bool optional = data.ContainsKey("schedule"); // Without the option every text stays as it was.
+        string reason = "The outage schedule is used only while the grid is off.";
+        if (optional && !gridOn) scheduled = ScheduledReturn(Get(data, "schedule"), now.Value, out reason);
+        string why = optional ? "\n" + reason : "";
+        if (scheduled != null) target = scheduled;
         if (target == null)
         {
             string state = Get(data, "raw") as string ?? "";
             return Empty(state == "" || state == "unknown" || state == "unavailable"
                 ? "No target time is available. Create the time-only helper input_datetime.grid_autonomy_target " +
-                  "in Home Assistant, or enter a time such as 08:00 in Settings."
-                : "The target helper must hold a time without a date, for example 08:00.");
+                  "in Home Assistant, or enter a time such as 08:00 in Settings." + why
+                : "The target helper must hold a time without a date, for example 08:00." + why);
         }
         // The next occurrence is at most 24 hours away, or 25 when daylight saving time ends.
+        // A scheduled outage can also cover tomorrow.
         double needed = (target.Value - now.Value) / 3600;
-        if (needed <= 0 || needed > 25.1) return Empty("The target time from Home Assistant is not usable.");
+        if (needed <= 0 || (scheduled == null && needed > 25.1))
+            return Empty("The target time from Home Assistant is not usable." + why);
 
         DateTime start = Local(now.Value), end = Local(target.Value);
-        string clock = end.ToString("HH:mm", CultureInfo.InvariantCulture);
+        // A scheduled return a day or more away needs its day, or it reads as today.
+        bool far = scheduled != null && needed >= 24;
+        string clock = far ? When(end, start) : end.ToString("HH:mm", CultureInfo.InvariantCulture);
+        string lead = (gridOn ? "If the grid fails, until " : scheduled != null ? "Until scheduled return " : "Until ") + clock;
+        string tail = (scheduled != null ? ", due " : " for ") + clock; // Short, to fit the tooltip.
+        string until = (far ? "the scheduled return " : scheduled != null ? "the scheduled return at " : "") + clock;
+        string goal = "\nTarget: " + When(end, start) + ", " + TrayApp.Dur(needed * 60) + " away." +
+            (scheduled != null ? "\nSource: outage schedule. Power may return earlier or later."
+                : optional ? "\nSource: fixed time. " + reason : "");
         double? runtime = Reading(Get(data, "runtime"), "time");
         double? battery = Reading(Get(data, "battery"), "power");
         double? house = Reading(Get(data, "house"), "power");
@@ -324,20 +421,22 @@ sealed class Advice
         if (energy < 0) energy = null;
 
         if (!gridOn && battery <= 0)
-            return Create(gridOn, clock, "battery not discharging", "The battery is not discharging",
-                "Another source covers the load, so there is nothing to cut right now. Advice returns when the battery starts to discharge.", "");
+            return Create(gridOn, lead, tail, "battery not discharging", "The battery is not discharging",
+                "Another source covers the load, so there is nothing to cut right now. Advice returns when the battery starts to discharge." +
+                (optional ? goal : ""), "");
 
         // During an outage the battery reading already accounts for solar. On grid only the house load is relevant.
         double? drain = !gridOn && battery >= 1 ? battery : house;
         bool derived = runtime == null && energy != null && drain != null;
         if (derived) runtime = energy / drain;
         if (runtime == null || runtime > 8760)
-            return Create(gridOn, clock, "no estimate", "No estimate until " + clock,
-                "This needs a runtime reading, or usable energy in Wh or kWh together with a load in W or kW.", "");
+            return Create(gridOn, lead, tail, "no estimate", "No estimate until " + until,
+                "This needs a runtime reading, or usable energy in Wh or kWh together with a load in W or kW." +
+                (optional ? goal : ""), "");
 
         string detail = (derived ? "Estimated runtime from usable energy, before conversion losses: ≈" : "Runtime forecast: ≈") +
             TrayApp.Dur(runtime.Value * 60) + ", until " + When(Local(now.Value + runtime.Value * 3600), start) +
-            ".\nTarget: " + When(end, start) + ", " + TrayApp.Dur(needed * 60) + " away.";
+            "." + goal;
         const string note = "\n\nAssumes the battery keeps discharging at a steady rate. BatteryTray never switches your devices.";
 
         // Another source, usually solar, covers the part of the house load that the battery does not.
@@ -350,8 +449,8 @@ sealed class Advice
         {
             double spare = runtime.Value - needed;
             return spare < needed * 0.1
-                ? Create(gridOn, clock, "just enough", "Just enough battery until " + clock, detail + "\nAvoid adding load." + note, "")
-                : Create(gridOn, clock, "on track", "Enough battery until " + clock,
+                ? Create(gridOn, lead, tail, "just enough", "Just enough battery until " + until, detail + "\nAvoid adding load." + note, "")
+                : Create(gridOn, lead, tail, "on track", "Enough battery until " + until,
                     detail + "\nAbout " + TrayApp.Dur(spare * 60) + " to spare." + note, "");
         }
 
@@ -359,14 +458,14 @@ sealed class Advice
         // Usable energy gives a true average limit. Otherwise scale the current load by the forecast.
         double? budget = energy != null ? energy / needed : drain * share;
         if (share < 0.02 || budget < 10)
-            return Create(gridOn, clock, "out of reach", clock + " is out of reach on battery alone",
+            return Create(gridOn, lead, tail, "out of reach", Char.ToUpperInvariant(until[0]) + until.Substring(1) + " is out of reach on battery alone",
                 detail + "\nReducing load will extend the runtime but cannot cover the whole period." + note, "");
 
         if (budget == null || drain == null)
         {
             string percent = Math.Ceiling((1 - share) * 100 - 1e-6).ToString("0", CultureInfo.InvariantCulture) + "%";
             string limit = budget == null ? "" : "\nKeep the average load below " + Power(budget.Value, -1) + ".";
-            return Create(gridOn, clock, "cut load by " + percent, "Cut the load by about " + percent + " to last until " + clock,
+            return Create(gridOn, lead, tail, "cut load by " + percent, "Cut the load by about " + percent + " to last until " + until,
                 detail + limit + Suggest(Get(data, "loads") as IList, null) + note, "cut " + percent);
         }
 
@@ -376,18 +475,18 @@ sealed class Advice
             // A whole-house limit would hold only while the other source lasts, so limit the battery instead.
             string discharge = "\nKeep the average battery discharge below " + Power(budget.Value, -1) + ". Now " + Power(drain.Value, 0) + ".";
             return cut <= 0
-                ? Create(gridOn, clock, "battery below " + Power(budget.Value, -1), "Keep battery discharge below " + Power(budget.Value, -1) + " to last until " + clock,
+                ? Create(gridOn, lead, tail, "battery below " + Power(budget.Value, -1), "Keep battery discharge below " + Power(budget.Value, -1) + " to last until " + until,
                     detail + discharge + note, "")
-                : Create(gridOn, clock, "cut at least " + Power(cut, 1), "Cut at least " + Power(cut, 1) + " to last until " + clock,
+                : Create(gridOn, lead, tail, "cut at least " + Power(cut, 1), "Cut at least " + Power(cut, 1) + " to last until " + until,
                     detail + discharge + Suggest(Get(data, "loads") as IList, cut) + note, "");
         }
         double load = house ?? drain.Value, allowed = load - cut;
         if (allowed < 10) { load = drain.Value; allowed = budget.Value; }
         if (cut <= 0)
-            return Create(gridOn, clock, "stay below " + Power(allowed, -1), "Keep the load below " + Power(allowed, -1) + " to last until " + clock,
+            return Create(gridOn, lead, tail, "stay below " + Power(allowed, -1), "Keep the load below " + Power(allowed, -1) + " to last until " + until,
                 detail + "\nThe load is " + Power(load, 0) + " now, but the forecast expects higher use." + note,
                 "max " + Power(allowed, -1));
-        return Create(gridOn, clock, "cut " + Power(cut, 1), "Cut about " + Power(cut, 1) + " to last until " + clock,
+        return Create(gridOn, lead, tail, "cut " + Power(cut, 1), "Cut about " + Power(cut, 1) + " to last until " + until,
             detail + "\nKeep the average load below " + Power(allowed, -1) + ". Now " + Power(load, 0) + "." +
             Suggest(Get(data, "loads") as IList, cut) + note, "cut " + Power(cut, 1));
     }
@@ -646,9 +745,10 @@ class TrayApp : ApplicationContext
     async Task UpdateAdvice(HttpClient client)
     {
         if (grid == "") return;
-        if (autonomy.Target == "")
+        if (autonomy.Target == "" && (autonomy.Schedule == "" || grid == "on"))
         {
-            SetAdvice(Advice.Empty("No target time is set. Enter a time or a helper in Settings."));
+            SetAdvice(Advice.Empty(autonomy.Schedule == "" ? "No target time is set. Enter a time or a helper in Settings."
+                : "No fixed target time is set. The outage schedule is used only while the grid is off."));
             return;
         }
         if (DateTime.UtcNow < nextAdvice) return;
@@ -807,6 +907,7 @@ class TrayApp : ApplicationContext
 
         int pct = (int)Math.Round(soc.Value);
         string label = pct.ToString(CultureInfo.InvariantCulture);
+        if (state != grid && autonomy.Schedule != "") nextAdvice = DateTime.MinValue; // A new outage may have a scheduled end.
         grid = state;
         baseTip = FormatTip(p, grid, pct, DateTime.UtcNow);
         Show(grid == "on" ? IconPainter.Green : IconPainter.Red, label, Advice.Tooltip(baseTip, advice.Hint));
@@ -890,7 +991,7 @@ static class Program
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             var demo = new Profile { Server = "https://home.example.org", Dashboard = "/energy" };
-            var plan = new Autonomy { House = "sensor.house_power", Energy = "sensor.battery_usable_energy",
+            var plan = new Autonomy { Schedule = "sensor.outages_electricity", House = "sensor.house_power", Energy = "sensor.battery_usable_energy",
                 Loads = new string[] { "sensor.water_heater_power", "sensor.dehumidifier_power" } };
             using (Form form = args[0] == "--settings-preview" ? (Form)new SettingsForm(demo, plan, true)
                 : new AdviceForm(Advice.Sample(), delegate { }))
