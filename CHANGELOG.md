@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.7.0
+
+- Set an optional target time, such as 08:00, and see whether the battery should last until then. An existing time-only `input_datetime.grid_autonomy_target` helper is used automatically.
+- Show how much load to cut in the outage tooltip, the tray menu and a new **Autonomy target** window. With the grid on, the menu and window show what would happen if it failed now.
+- Optionally read house load, usable energy and the power of noncritical loads you list. W, kW, Wh and kWh are converted. Missing or unsuitable readings give no estimate.
+- Keep the feature read-only. BatteryTray never switches devices and only names loads from your list.
+- Store these options in `autonomy.ini`. The protected profile, `settings.ini` and the six-field reading are unchanged, so existing setups and rollback keep working.
+
+[Compare with v0.6.0](https://github.com/artemiuss/ha-battery-tray/compare/v0.6.0...v0.7.0)
+
 ## v0.6.0
 
 - Require fresh authorization for non-default legacy URLs. Test profile isolation, draft releases, duplicate assets and fallback preferences.

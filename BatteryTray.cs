@@ -7,6 +7,8 @@
 // Test:   BatteryTray.exe --render on 69 out.png [size]   (draws the icon to a PNG and exits)
 
 using System;
+using System.Collections;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -18,12 +20,14 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
+using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
 [assembly: AssemblyTitle("Inverter Battery Tray")]
 [assembly: AssemblyProduct("Inverter Battery Tray")]
-[assembly: AssemblyVersion("0.6.0.0")]
-[assembly: AssemblyFileVersion("0.6.0.0")]
+[assembly: AssemblyVersion("0.7.0.0")]
+[assembly: AssemblyFileVersion("0.7.0.0")]
 
 static class Native
 {
@@ -156,6 +160,311 @@ sealed class PowerAlerts
     }
 }
 
+// Read-only advice for lasting until a target time. Missing readings give no estimate, never a guess.
+sealed class Advice
+{
+    public const string DefaultMenu = "Autonomy target";
+    public bool HasTarget;
+    public string Menu = DefaultMenu, Headline = "No autonomy estimate", Detail = "", Hint = "";
+
+    public static Advice Empty(string reason)
+    {
+        return new Advice { Detail = reason };
+    }
+
+    static object Get(IDictionary<string, object> data, string key)
+    {
+        object value;
+        return data.TryGetValue(key, out value) ? value : null;
+    }
+
+    static double? Number(object raw)
+    {
+        if (raw == null || raw is bool) return null;
+        double value;
+        string text = Convert.ToString(raw, CultureInfo.InvariantCulture);
+        if (!Double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out value) ||
+            Double.IsNaN(value) || Double.IsInfinity(value)) return null;
+        return value;
+    }
+
+    // Readings are [state, unit, name]. Returns watts, watt-hours or hours; an unexpected unit is unusable.
+    static double? Reading(object raw, string kind)
+    {
+        var parts = raw as IList;
+        if (parts == null || parts.Count < 2) return null;
+        double? value = Number(parts[0]);
+        string unit = (parts[1] as string ?? "").Trim();
+        double factor;
+        switch (kind + ":" + unit)
+        {
+            case "power:": case "power:W": case "energy:Wh": case "time:": case "time:h": factor = 1; break;
+            case "power:kW": case "energy:kWh": factor = 1000; break;
+            case "power:MW": case "energy:MWh": factor = 1000000; break;
+            case "time:d": factor = 24; break;
+            case "time:min": factor = 1 / 60d; break;
+            case "time:s": factor = 1 / 3600d; break;
+            default: return null;
+        }
+        return value * factor;
+    }
+
+    // Round reductions up and limits down so the displayed number never promises too much.
+    static string Power(double watts, int direction)
+    {
+        double step = watts < 1000 ? 10 : 100, n = watts / step;
+        n = direction > 0 ? Math.Ceiling(n - 1e-6) : direction < 0 ? Math.Floor(n + 1e-6) : Math.Round(n);
+        watts = n * step;
+        return watts < 1000 ? watts.ToString("0", CultureInfo.InvariantCulture) + " W"
+            : (watts / 1000).ToString("0.0", CultureInfo.InvariantCulture) + " kW";
+    }
+
+    static DateTime Local(double epoch)
+    {
+        return new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddSeconds(epoch).ToLocalTime();
+    }
+
+    static string When(DateTime time, DateTime now)
+    {
+        string day = time.Date == now.Date ? "today" : time.Date == now.Date.AddDays(1) ? "tomorrow"
+            : time.ToString("d MMM", CultureInfo.InvariantCulture);
+        return day + " " + time.ToString("HH:mm", CultureInfo.InvariantCulture);
+    }
+
+    static string Names(List<KeyValuePair<string, double>> items, int limit)
+    {
+        var names = new List<string>();
+        foreach (var item in items)
+            if (names.Count < limit) names.Add(item.Key + " (" + Power(item.Value, 0) + ")");
+        string text = string.Join(", ", names.ToArray());
+        return items.Count > limit ? text + " and " + (items.Count - limit) + " more" : text;
+    }
+
+    // Suggest only loads the user listed: one that is big enough, otherwise the largest first.
+    static string Suggest(IList readings, double? cut)
+    {
+        if (readings == null || readings.Count == 0) return "";
+        var active = new List<KeyValuePair<string, double>>();
+        int unusable = 0;
+        foreach (object raw in readings)
+        {
+            double? watts = Reading(raw, "power");
+            if (watts == null || watts < 0) { unusable++; continue; }
+            if (watts < 10) continue;
+            var parts = (IList)raw;
+            string name = parts.Count > 2 ? (parts[2] as string ?? "").Trim() : "";
+            if (name == "") name = "Unnamed load";
+            if (name.Length > 40) name = name.Substring(0, 39) + "…";
+            active.Add(new KeyValuePair<string, double>(name, watts.Value));
+        }
+        active.Sort((a, b) => b.Value.CompareTo(a.Value));
+
+        string text = "";
+        if (active.Count == 0)
+            text = unusable < readings.Count ? "\nYour listed noncritical loads use little power now." : "";
+        else if (cut == null)
+            text = "\nLargest noncritical loads now: " + Names(active, 3) + ".";
+        else
+        {
+            var chosen = new List<KeyValuePair<string, double>>();
+            double saved = 0;
+            int single = active.FindLastIndex(item => item.Value >= cut);
+            if (single >= 0) { chosen.Add(active[single]); saved = active[single].Value; }
+            else foreach (var item in active)
+            {
+                if (saved >= cut) break;
+                chosen.Add(item);
+                saved += item.Value;
+            }
+            text = "\nConsider switching off: " + Names(chosen, 5) + ".";
+            if (saved < cut)
+                text += "\nThat saves about " + Power(saved, -1) + ". Find another " + Power(cut.Value - saved, 1) + " elsewhere.";
+        }
+        if (unusable > 0) text += "\nNoncritical loads without a usable watt reading: " + unusable + ".";
+        return text;
+    }
+
+    static Advice Create(bool gridOn, string clock, string menu, string headline, string detail, string hint)
+    {
+        return new Advice {
+            HasTarget = true,
+            Menu = (gridOn ? "If the grid fails, until " : "Until ") + clock + ": " + menu,
+            Headline = gridOn ? "If the grid failed now: " + Char.ToLowerInvariant(headline[0]) + headline.Substring(1) : headline,
+            Detail = detail,
+            Hint = gridOn || hint == "" ? "" : hint + " for " + clock
+        };
+    }
+
+    public static Advice Evaluate(string json, bool gridOn)
+    {
+        var data = new JavaScriptSerializer().DeserializeObject(json) as IDictionary<string, object>;
+        double? now = data == null ? null : Number(Get(data, "now"));
+        if (now == null) throw new FormatException("Unexpected autonomy response.");
+        double? target = Number(Get(data, "target"));
+        if (target == null)
+        {
+            string state = Get(data, "raw") as string ?? "";
+            return Empty(state == "" || state == "unknown" || state == "unavailable"
+                ? "No target time is available. Create the time-only helper input_datetime.grid_autonomy_target " +
+                  "in Home Assistant, or enter a time such as 08:00 in Settings."
+                : "The target helper must hold a time without a date, for example 08:00.");
+        }
+        // The next occurrence is at most 24 hours away, or 25 when daylight saving time ends.
+        double needed = (target.Value - now.Value) / 3600;
+        if (needed <= 0 || needed > 25.1) return Empty("The target time from Home Assistant is not usable.");
+
+        DateTime start = Local(now.Value), end = Local(target.Value);
+        string clock = end.ToString("HH:mm", CultureInfo.InvariantCulture);
+        double? runtime = Reading(Get(data, "runtime"), "time");
+        double? battery = Reading(Get(data, "battery"), "power");
+        double? house = Reading(Get(data, "house"), "power");
+        double? energy = Reading(Get(data, "energy"), "energy");
+        if (runtime < 0 || runtime > 8760) runtime = null;
+        if (house < 1) house = null;
+        if (energy < 0) energy = null;
+
+        if (!gridOn && battery <= 0)
+            return Create(gridOn, clock, "battery not discharging", "The battery is not discharging",
+                "Another source covers the load, so there is nothing to cut right now. Advice returns when the battery starts to discharge.", "");
+
+        // During an outage the battery reading already accounts for solar. On grid only the house load is relevant.
+        double? drain = !gridOn && battery >= 1 ? battery : house;
+        bool derived = runtime == null && energy != null && drain != null;
+        if (derived) runtime = energy / drain;
+        if (runtime == null || runtime > 8760)
+            return Create(gridOn, clock, "no estimate", "No estimate until " + clock,
+                "This needs a runtime reading, or usable energy in Wh or kWh together with a load in W or kW.", "");
+
+        string detail = (derived ? "Estimated runtime from usable energy, before conversion losses: ≈" : "Runtime forecast: ≈") +
+            TrayApp.Dur(runtime.Value * 60) + ", until " + When(Local(now.Value + runtime.Value * 3600), start) +
+            ".\nTarget: " + When(end, start) + ", " + TrayApp.Dur(needed * 60) + " away.";
+        const string note = "\n\nAssumes the battery keeps discharging at a steady rate. BatteryTray never switches your devices.";
+
+        // Another source, usually solar, covers the part of the house load that the battery does not.
+        double other = !gridOn && battery >= 1 && house != null ? house.Value - battery.Value : 0;
+        bool shared = other >= Math.Max(50, house.GetValueOrDefault() * 0.1);
+        if (shared)
+            detail += "\nOther sources cover about " + Power(other, 0) + " now. If they stop, the battery must supply that too.";
+
+        if (runtime >= needed)
+        {
+            double spare = runtime.Value - needed;
+            return spare < needed * 0.1
+                ? Create(gridOn, clock, "just enough", "Just enough battery until " + clock, detail + "\nAvoid adding load." + note, "")
+                : Create(gridOn, clock, "on track", "Enough battery until " + clock,
+                    detail + "\nAbout " + TrayApp.Dur(spare * 60) + " to spare." + note, "");
+        }
+
+        double share = runtime.Value / needed;
+        // Usable energy gives a true average limit. Otherwise scale the current load by the forecast.
+        double? budget = energy != null ? energy / needed : drain * share;
+        if (share < 0.02 || budget < 10)
+            return Create(gridOn, clock, "out of reach", clock + " is out of reach on battery alone",
+                detail + "\nReducing load will extend the runtime but cannot cover the whole period." + note, "");
+
+        if (budget == null || drain == null)
+        {
+            string percent = Math.Ceiling((1 - share) * 100 - 1e-6).ToString("0", CultureInfo.InvariantCulture) + "%";
+            string limit = budget == null ? "" : "\nKeep the average load below " + Power(budget.Value, -1) + ".";
+            return Create(gridOn, clock, "cut load by " + percent, "Cut the load by about " + percent + " to last until " + clock,
+                detail + limit + Suggest(Get(data, "loads") as IList, null) + note, "cut " + percent);
+        }
+
+        double cut = drain.Value - budget.Value;
+        if (shared)
+        {
+            // A whole-house limit would hold only while the other source lasts, so limit the battery instead.
+            string discharge = "\nKeep the average battery discharge below " + Power(budget.Value, -1) + ". Now " + Power(drain.Value, 0) + ".";
+            return cut <= 0
+                ? Create(gridOn, clock, "battery below " + Power(budget.Value, -1), "Keep battery discharge below " + Power(budget.Value, -1) + " to last until " + clock,
+                    detail + discharge + note, "")
+                : Create(gridOn, clock, "cut at least " + Power(cut, 1), "Cut at least " + Power(cut, 1) + " to last until " + clock,
+                    detail + discharge + Suggest(Get(data, "loads") as IList, cut) + note, "");
+        }
+        double load = house ?? drain.Value, allowed = load - cut;
+        if (allowed < 10) { load = drain.Value; allowed = budget.Value; }
+        if (cut <= 0)
+            return Create(gridOn, clock, "stay below " + Power(allowed, -1), "Keep the load below " + Power(allowed, -1) + " to last until " + clock,
+                detail + "\nThe load is " + Power(load, 0) + " now, but the forecast expects higher use." + note,
+                "max " + Power(allowed, -1));
+        return Create(gridOn, clock, "cut " + Power(cut, 1), "Cut about " + Power(cut, 1) + " to last until " + clock,
+            detail + "\nKeep the average load below " + Power(allowed, -1) + ". Now " + Power(load, 0) + "." +
+            Suggest(Get(data, "loads") as IList, cut) + note, "cut " + Power(cut, 1));
+    }
+
+    // Synthetic outage for the preview: 22:00, 6 of 10 hours covered.
+    public static Advice Sample()
+    {
+        double now = (new DateTime(2026, 1, 15, 22, 0, 0, DateTimeKind.Local).ToUniversalTime() -
+            new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds;
+        return Evaluate("{\"now\":" + now.ToString("0", CultureInfo.InvariantCulture) +
+            ",\"target\":" + (now + 36000).ToString("0", CultureInfo.InvariantCulture) +
+            ",\"runtime\":[\"6\",\"h\"],\"battery\":[\"500\",\"W\"],\"house\":[\"0.5\",\"kW\"],\"energy\":[\"3\",\"kWh\"]," +
+            "\"loads\":[[\"140\",\"W\",\"Dehumidifier\"],[\"90\",\"W\",\"Aquarium light\"]]}", false);
+    }
+
+    // Replace the end time in an outage tooltip with the action, if it fits the 63-character limit.
+    public static string Tooltip(string tip, string hint)
+    {
+        int left = tip.LastIndexOf(" left · ", StringComparison.Ordinal);
+        if (hint == "" || left < 0) return tip;
+        string result = tip.Substring(0, left) + " left · " + hint;
+        return result.Length <= 63 ? result : tip;
+    }
+}
+
+sealed class AdviceForm : Form
+{
+    readonly Label headline = new Label(), detail = new Label();
+
+    public AdviceForm(Advice advice, Action configure)
+    {
+        Text = "BatteryTray autonomy target";
+        StartPosition = FormStartPosition.CenterScreen;
+        Font = new Font("Segoe UI", 9);
+        BackColor = Color.White;
+        ForeColor = Color.FromArgb(25, 42, 59);
+        MinimizeBox = MaximizeBox = false;
+        AutoScaleMode = AutoScaleMode.None;
+        FormBorderStyle = FormBorderStyle.FixedDialog;
+        AutoSize = true;
+        AutoSizeMode = AutoSizeMode.GrowAndShrink;
+        float scale;
+        using (Graphics graphics = CreateGraphics()) scale = graphics.DpiX / 96f;
+        Func<int, int> px = n => (int)Math.Ceiling(n * scale);
+
+        var layout = new FlowLayoutPanel { FlowDirection = FlowDirection.TopDown, WrapContents = false,
+            AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Padding = new Padding(px(20), px(16), px(20), px(16)) };
+        headline.Font = new Font("Segoe UI", 12, FontStyle.Bold);
+        foreach (Label label in new Label[] { headline, detail })
+        {
+            label.AutoSize = true;
+            label.UseMnemonic = false; // Friendly names may contain an ampersand.
+            label.MinimumSize = new Size(px(440), 0);
+            label.MaximumSize = new Size(px(440), 0);
+            label.Margin = new Padding(0, 0, 0, px(12));
+            layout.Controls.Add(label);
+        }
+        var buttons = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = Padding.Empty };
+        var settings = new Button { Text = "Settings...", Width = px(100), Height = px(30), Margin = new Padding(0, 0, px(10), 0) };
+        settings.Click += delegate { configure(); };
+        var close = new Button { Text = "Close", Width = px(86), Height = px(30), Margin = Padding.Empty };
+        close.Click += delegate { Close(); };
+        buttons.Controls.Add(settings);
+        buttons.Controls.Add(close);
+        layout.Controls.Add(buttons);
+        Controls.Add(layout);
+        CancelButton = close;
+        Display(advice);
+    }
+
+    public void Display(Advice advice)
+    {
+        if (headline.Text != advice.Headline) headline.Text = advice.Headline;
+        if (detail.Text != advice.Detail) detail.Text = advice.Detail;
+    }
+}
+
 class TrayApp : ApplicationContext
 {
     const int PollMs = 10000;
@@ -171,6 +480,12 @@ class TrayApp : ApplicationContext
     DateTime nextCheck = DateTime.MinValue;
     int failures;
     readonly PowerAlerts alerts = PowerAlerts.Load(Profile.Folder);
+    Autonomy autonomy = Autonomy.Load(Profile.Folder);
+    Advice advice = Advice.Empty("");
+    AdviceForm adviceForm;
+    readonly ToolStripMenuItem adviceItem;
+    DateTime nextAdvice = DateTime.MinValue;
+    string grid = "", baseTip = ""; // Empty grid means there is no current inverter reading.
 
     public TrayApp(string appDir)
     {
@@ -184,7 +499,9 @@ class TrayApp : ApplicationContext
         var open = new ToolStripMenuItem("Open Electricity dashboard", null, delegate { OpenDashboard(); });
         open.Font = new Font(open.Font, FontStyle.Bold);
         menu.Items.Add(open);
-        menu.Items.Add(new ToolStripMenuItem("Refresh now", null, delegate { Poll(); }));
+        adviceItem = new ToolStripMenuItem(Advice.DefaultMenu, null, delegate { ShowAdvice(); });
+        menu.Items.Add(adviceItem);
+        menu.Items.Add(new ToolStripMenuItem("Refresh now", null, delegate { nextAdvice = DateTime.MinValue; Poll(); }));
         menu.Items.Add(new ToolStripMenuItem("Settings...", null, delegate { EditSettings(); }));
         menu.Items.Add(AlertMenu());
         menu.Items.Add(new ToolStripSeparator());
@@ -280,6 +597,8 @@ class TrayApp : ApplicationContext
         if (previous != null) previous.Dispose();
         busy = false;
         failures = 0;
+        nextAdvice = DateTime.MinValue;
+        ClearAdvice();
         Show(IconPainter.Grey, "?", http == null ? "Right-click -> Settings to connect" : "Connecting to Home Assistant...");
         Poll();
     }
@@ -287,11 +606,68 @@ class TrayApp : ApplicationContext
     void EditSettings()
     {
         if (settings != null) { settings.Activate(); return; }
-        using (settings = new SettingsForm(profile, false))
+        using (settings = new SettingsForm(profile, autonomy, false))
         {
-            if (settings.ShowDialog() == DialogResult.OK) Connect(settings.Result);
+            if (settings.ShowDialog() == DialogResult.OK)
+            {
+                autonomy = settings.Plan;
+                Connect(settings.Result);
+            }
         }
         settings = null;
+    }
+
+    void ShowAdvice()
+    {
+        if (adviceForm == null)
+        {
+            adviceForm = new AdviceForm(advice, EditSettings);
+            adviceForm.FormClosed += delegate { adviceForm = null; };
+            adviceForm.Show();
+        }
+        adviceForm.Activate();
+    }
+
+    void SetAdvice(Advice next)
+    {
+        advice = next;
+        adviceItem.Text = next.Menu;
+        if (adviceForm != null) adviceForm.Display(next);
+        if (grid != "") tray.Text = Fit(Advice.Tooltip(baseTip, next.Hint));
+    }
+
+    void ClearAdvice()
+    {
+        grid = "";
+        SetAdvice(Advice.Empty("No current inverter data."));
+    }
+
+    // A separate request keeps the six-field reading and the icon independent of the optional sensors.
+    async Task UpdateAdvice(HttpClient client)
+    {
+        if (grid == "") return;
+        if (autonomy.Target == "")
+        {
+            SetAdvice(Advice.Empty("No target time is set. Enter a time or a helper in Settings."));
+            return;
+        }
+        if (DateTime.UtcNow < nextAdvice) return;
+        Advice next;
+        try
+        {
+            using (var body = new StringContent(autonomy.Query(profile), Encoding.UTF8, "application/json"))
+            using (var limit = new CancellationTokenSource(1500)) // Do not hold up the next icon update.
+            using (var resp = await client.PostAsync(profile.Server + "/api/template", body, limit.Token))
+            {
+                resp.EnsureSuccessStatusCode();
+                next = Advice.Evaluate(await resp.Content.ReadAsStringAsync(), grid == "on");
+            }
+        }
+        catch (Exception) { next = Advice.Empty("Could not read the target time and loads from Home Assistant."); }
+        if (client != http) return;
+        // Without a target or an answer there is no reason to ask every ten seconds.
+        if (!next.HasTarget) nextAdvice = DateTime.UtcNow.AddMinutes(1);
+        SetAdvice(next);
     }
 
     async void Poll()
@@ -309,6 +685,7 @@ class TrayApp : ApplicationContext
                 if (resp.StatusCode == System.Net.HttpStatusCode.Unauthorized)
                 {
                     failures = 0;
+                    ClearAdvice();
                     Show(IconPainter.Grey, "?", "Home Assistant rejected the token\nRight-click -> Settings");
                     return;
                 }
@@ -316,6 +693,7 @@ class TrayApp : ApplicationContext
                 failures = 0;
                 Apply(text);
             }
+            await UpdateAdvice(client);
         }
         catch (Exception)
         {
@@ -323,7 +701,10 @@ class TrayApp : ApplicationContext
             // One missed poll is tolerated; after two, never keep showing a stale colour.
             failures++;
             if (failures >= 2)
+            {
+                ClearAdvice();
                 Show(IconPainter.Grey, "?", "Home Assistant unreachable\nsince " + DateTime.Now.AddMilliseconds(-PollMs).ToString("HH:mm"));
+            }
         }
         finally { if (client == http) busy = false; }
     }
@@ -335,7 +716,7 @@ class TrayApp : ApplicationContext
         return null;
     }
 
-    static string Dur(double minutes)
+    internal static string Dur(double minutes)
     {
         int m = (int)Math.Round(minutes);
         if (m < 60) return m + "m";
@@ -413,29 +794,36 @@ class TrayApp : ApplicationContext
     void Apply(string text)
     {
         string[] p = text.Trim().Split('|');
-        string grid = p.Length > 0 ? p[0].Trim() : "";
+        string state = p.Length > 0 ? p[0].Trim() : "";
         double? soc = p.Length > 1 ? Num(p[1]) : null;
 
-        if (soc == null || soc < 0 || soc > 100 || (grid != "on" && grid != "off"))
+        if (soc == null || soc < 0 || soc > 100 || (state != "on" && state != "off"))
         {
+            nextAdvice = DateTime.MinValue;
+            ClearAdvice();
             Show(IconPainter.Grey, "?", "Inverter data unavailable");
             return;
         }
 
         int pct = (int)Math.Round(soc.Value);
         string label = pct.ToString(CultureInfo.InvariantCulture);
-        Show(grid == "on" ? IconPainter.Green : IconPainter.Red, label,
-            FormatTip(p, grid, pct, DateTime.UtcNow));
+        grid = state;
+        baseTip = FormatTip(p, grid, pct, DateTime.UtcNow);
+        Show(grid == "on" ? IconPainter.Green : IconPainter.Red, label, Advice.Tooltip(baseTip, advice.Hint));
         string message = alerts.Observe(grid, soc.Value);
         if (message != "")
             tray.ShowBalloonTip(8000, "BatteryTray", message,
                 grid == "off" || soc.Value <= alerts.Threshold ? ToolTipIcon.Warning : ToolTipIcon.Info);
     }
 
+    static string Fit(string tip)
+    {
+        return tip.Length > 63 ? tip.Substring(0, 63) : tip; // NotifyIcon.Text limit on .NET Framework
+    }
+
     void Show(Color bg, string label, string tip)
     {
-        if (tip.Length > 63) tip = tip.Substring(0, 63); // NotifyIcon.Text limit on .NET Framework
-        tray.Text = tip;
+        tray.Text = Fit(tip);
 
         int size = Native.GetSystemMetrics(Native.SM_CXSMICON);
         if (size < 16) size = 16;
@@ -465,6 +853,7 @@ class TrayApp : ApplicationContext
     {
         closing = true;
         if (settings != null) settings.Close();
+        if (adviceForm != null) adviceForm.Close();
         timer.Stop();
         if (http != null) http.Dispose();
         http = null;
@@ -496,12 +885,15 @@ static class Program
             return 0;
         }
 
-        if (args.Length == 2 && args[0] == "--settings-preview")
+        if (args.Length == 2 && (args[0] == "--settings-preview" || args[0] == "--autonomy-preview"))
         {
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             var demo = new Profile { Server = "https://home.example.org", Dashboard = "/energy" };
-            using (var form = new SettingsForm(demo, true))
+            var plan = new Autonomy { House = "sensor.house_power", Energy = "sensor.battery_usable_energy",
+                Loads = new string[] { "sensor.water_heater_power", "sensor.dehumidifier_power" } };
+            using (Form form = args[0] == "--settings-preview" ? (Form)new SettingsForm(demo, plan, true)
+                : new AdviceForm(Advice.Sample(), delegate { }))
             {
                 form.ShowInTaskbar = false;
                 form.Opacity = 0;

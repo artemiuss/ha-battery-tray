@@ -182,6 +182,124 @@ try {
     $fallback = $alertsType::Load($work)
     Assert-TrayResult ($fallback.Grid -and $fallback.Threshold -eq 20) 'corrupt alert preferences fall back to defaults'
 
+    # Autonomy settings live outside the protected profile.
+    $planType = $assembly.GetType('Autonomy',$true)
+    $plan = $planType::Load($work)
+    Assert-TrayResult ($plan.Target -eq 'input_datetime.grid_autonomy_target' -and $plan.House -eq '' -and
+        $plan.Energy -eq '' -and $plan.Loads.Length -eq 0) 'autonomy defaults for existing setups'
+    $query = ($plan.Query($config) | ConvertFrom-Json).template
+    Assert-TrayResult ($query.Contains("states('input_datetime.grid_autonomy_target')") -and
+        $query.Contains("'house': none") -and $query.Contains("'loads': []") -and
+        -not $query.Contains($config.Token)) 'autonomy query without optional sensors or token'
+    Assert-TrayResult (($config.Query() | ConvertFrom-Json).template.Split('|').Length -eq 6) 'six field query is unchanged'
+    $plan.Target = '8:00'
+    $plan.House = 'sensor.house_power'
+    $plan.Energy = 'sensor.usable_energy'
+    $plan.Loads = $planType::ParseLoads('sensor.heater_power, sensor.lamp_power,sensor.heater_power')
+    $plan.Save($work)
+    $plan = $planType::Load($work)
+    $query = ($plan.Query($config) | ConvertFrom-Json).template
+    Assert-TrayResult ($plan.Target -eq '08:00' -and $plan.House -eq 'sensor.house_power' -and
+        $plan.Energy -eq 'sensor.usable_energy' -and $plan.Loads.Length -eq 2 -and
+        $query.Contains("set t = '08:00'") -and $query.Contains("states('sensor.lamp_power')")) 'autonomy settings round trip'
+    Assert-TrayResult ($profile::Load($custom,$work).Query() -eq $config.Query()) 'protected profile stays readable'
+    foreach ($bad in @('24:00','08:60','sensor.target',"input_datetime.x') }}",'tomorrow')) {
+        $plan.Target = $bad
+        Assert-Rejected { $plan.Validate() } "reject target $bad"
+    }
+    $plan.Target = ''
+    $plan.Validate()
+    Assert-Rejected { $plan.Query($config) } 'no request without a target'
+    $plan.Loads = [string[]]@("sensor.x') }}")
+    Assert-Rejected { $plan.Validate() } 'reject template text in noncritical loads'
+    [IO.File]::WriteAllText((Join-Path $work 'autonomy.ini'),'target=broken')
+    Assert-TrayResult ($planType::Load($work).Target -eq 'input_datetime.grid_autonomy_target') 'corrupt autonomy settings fall back to defaults'
+
+    # All advice cases start at 22:00 local time and aim for 08:00, ten hours later.
+    $adviceType = $assembly.GetType('Advice',$true)
+    $start = [DateTimeOffset]::new([DateTime]'2026-01-15 22:00:00').ToUnixTimeSeconds()
+    $end = [DateTimeOffset]::new([DateTime]'2026-01-16 08:00:00').ToUnixTimeSeconds()
+    function Get-Advice([bool]$gridOn, [string]$fields) {
+        $adviceType::Evaluate('{"now":' + $start + ',"target":' + $end + ',' + $fields + '}', $gridOn)
+    }
+    $loads = '"loads":[["140","W","Dehumidifier"],["0.3","kW","Heater & fan"],["900","W","Boiler"],["2","W","Lamp"]]'
+    $a = Get-Advice $false ('"runtime":["6","h"],"battery":["500","W"],"energy":["3","kWh"],' + $loads)
+    Assert-TrayResult ($a.HasTarget -and $a.Menu -eq 'Until 08:00: cut 200 W' -and $a.Hint -eq 'cut 200 W for 08:00' -and
+        $a.Detail -match 'below 300 W\. Now 500 W' -and $a.Detail -match 'until tomorrow 04:00' -and
+        $a.Detail -match 'switching off: Heater & fan \(300 W\)\.') 'cut with the smallest sufficient load'
+    $a = Get-Advice $false ('"runtime":["360","min"],"battery":["0.5","kW"],"energy":["3000","Wh"],' +
+        '"loads":[["90","W","Lamp"],["50","W","Fan"],["unavailable","W","Pump"],["5","kWh","Meter"]]')
+    Assert-TrayResult ($a.Menu -eq 'Until 08:00: cut 200 W' -and $a.Detail -match 'Lamp \(90 W\), Fan \(50 W\)' -and
+        $a.Detail -match 'another 60 W' -and $a.Detail -match 'usable watt reading: 2') 'convert units and report uncovered watts'
+    $a = Get-Advice $false '"runtime":["6","h"],"battery":["500","W"]'
+    Assert-TrayResult ($a.Menu -eq 'Until 08:00: cut 200 W') 'scale current load without an energy sensor'
+    $a = Get-Advice $false '"runtime":["6","h"],"battery":["500","W"],"house":["800","W"]'
+    Assert-TrayResult ($a.Menu -eq 'Until 08:00: cut at least 200 W' -and $a.Hint -eq '' -and
+        $a.Detail -match 'battery discharge below 300 W\. Now 500 W' -and $a.Detail -match 'cover about 300 W now') 'limit the battery while solar helps'
+    $a = Get-Advice $false '"runtime":["12","h"],"battery":["500","W"],"house":["2500","W"]'
+    Assert-TrayResult ($a.Menu -eq 'Until 08:00: on track' -and $a.Detail -match 'cover about 2\.0 kW now') 'warn that solar may stop'
+    $a = Get-Advice $false '"runtime":["6","h"],"battery":["250","W"],"house":["800","W"],"energy":["3","kWh"]'
+    Assert-TrayResult ($a.Menu -eq 'Until 08:00: battery below 300 W' -and $a.Hint -eq '') 'battery limit with solar and a low draw'
+    $a = Get-Advice $false '"runtime":["6","h"],"battery":["530","W"],"house":["500","W"]'
+    Assert-TrayResult ($a.Menu -eq 'Until 08:00: cut 220 W' -and $a.Detail -match 'load below 280 W\. Now 500 W' -and
+        $a.Detail -notmatch 'Other sources') 'conversion losses are not another source'
+    $a = Get-Advice $false ('"runtime":["6","h"],' + $loads)
+    Assert-TrayResult ($a.Hint -eq 'cut 40% for 08:00' -and $a.Detail -match 'loads now: Boiler') 'percentage without a watt reading'
+    $a = Get-Advice $false '"runtime":["6","h"],"battery":["250","W"],"energy":["3","kWh"]'
+    Assert-TrayResult ($a.Hint -eq 'max 300 W for 08:00') 'momentary load below the average limit'
+    $a = Get-Advice $false '"runtime":["12","h"],"battery":["500","W"]'
+    Assert-TrayResult ($a.Menu -eq 'Until 08:00: on track' -and $a.Hint -eq '' -and $a.Detail -match '2h 00m to spare') 'target covered'
+    $a = Get-Advice $false '"runtime":["10.5","h"]'
+    Assert-TrayResult ($a.Menu -eq 'Until 08:00: just enough') 'small margin'
+    $a = Get-Advice $false '"runtime":["0","h"],"battery":["500","W"]'
+    Assert-TrayResult ($a.Menu -eq 'Until 08:00: out of reach' -and $a.Hint -eq '') 'no impossible watt limit'
+    $a = Get-Advice $false '"runtime":["6","h"],"battery":["-300","W"]'
+    Assert-TrayResult ($a.Menu -match 'not discharging' -and $a.Hint -eq '') 'no reduction while another source charges'
+    $a = Get-Advice $true ('"runtime":["6","h"],"battery":["-3000","W"],"house":["500","W"],' + $loads)
+    Assert-TrayResult ($a.Menu -eq 'If the grid fails, until 08:00: cut 200 W' -and $a.Hint -eq '' -and
+        $a.Headline -cmatch '^If the grid failed now: cut') 'hypothetical outage while the grid is on'
+    $a = Get-Advice $true '"runtime":["unknown","h"],"house":["500","W"],"energy":["3","kWh"]'
+    Assert-TrayResult ($a.Detail -match 'before conversion losses' -and $a.Menu -match 'cut 200 W') 'runtime from usable energy'
+    foreach ($fields in @('"runtime":["unavailable","h"]','"runtime":["6","%"]','"runtime":["-1","h"]','"runtime":["NaN","h"]',
+        '"runtime":null,"house":["500","W"],"energy":["3",null]','"runtime":null,"house":["5","kWh"],"energy":["3","kWh"]',
+        '"runtime":null,"house":["0","W"],"energy":["3","kWh"]')) {
+        $a = Get-Advice $false $fields
+        Assert-TrayResult ($a.Menu -eq 'Until 08:00: no estimate' -and $a.Hint -eq '') "no estimate from $fields"
+    }
+    $a = $adviceType::Evaluate('{"now":' + $start + ',"raw":"unknown","target":null,"runtime":["6","h"]}', $false)
+    Assert-TrayResult (-not $a.HasTarget -and $a.Menu -eq 'Autonomy target' -and $a.Hint -eq '' -and
+        $a.Detail -match 'Create the time-only helper') 'missing helper stays quiet'
+    $a = $adviceType::Evaluate('{"now":' + $start + ',"raw":"2026-01-16 08:00:00","target":null}', $false)
+    Assert-TrayResult (-not $a.HasTarget -and $a.Detail -match 'without a date') 'reject dated helper'
+    # The end time must allow for a clock change on the way. Skip zones without one.
+    $zone = [TimeZoneInfo]::Local
+    $change = 1..365 | ForEach-Object { ([DateTime]'2026-01-01 22:00:00').AddDays($_) } |
+        Where-Object { $zone.GetUtcOffset($_) -ne $zone.GetUtcOffset($_.AddHours(10)) } | Select-Object -First 1
+    if ($change) {
+        $from = [DateTimeOffset]::new($change).ToUnixTimeSeconds()
+        $clock = [DateTimeOffset]::FromUnixTimeSeconds($from + 28800).LocalDateTime.ToString('HH:mm')
+        $a = $adviceType::Evaluate('{"now":' + $from + ',"target":' + ($from + 36000) + ',"runtime":["8","h"]}', $false)
+        Assert-TrayResult ($a.Detail -match "until tomorrow $clock\.") 'end time across a clock change'
+    }
+    foreach ($seconds in @(0,-60,172800)) {
+        $a = $adviceType::Evaluate('{"now":' + $start + ',"target":' + ($start + $seconds) + ',"runtime":["6","h"]}', $false)
+        Assert-TrayResult (-not $a.HasTarget -and $a.Hint -eq '') "ignore target $seconds seconds away"
+    }
+    foreach ($bad in @('','not json','[]','{"target":1}')) {
+        Assert-Rejected { $adviceType::Evaluate($bad,$false) } "reject autonomy response '$bad'"
+    }
+
+    $params[0] = 'off|52|6|||Off since 21:10'.Split('|')
+    $params[1] = 'off'
+    $params[2] = 52
+    $value = $tip.Invoke($null,$params)
+    $short = $adviceType::Tooltip($value,'cut 200 W for 08:00')
+    Assert-TrayResult ($short.EndsWith('6h 00m left ' + [char]0xB7 + ' cut 200 W for 08:00') -and
+        $short.StartsWith('GRID OFF since 21:10') -and $short.Length -le 63) 'action in the outage tooltip'
+    Assert-TrayResult ($adviceType::Tooltip($value,'') -eq $value -and
+        $adviceType::Tooltip($value,('x' * 40)) -eq $value -and
+        $adviceType::Tooltip('Grid on','cut 200 W for 08:00') -eq 'Grid on') 'keep the usual tooltip otherwise'
+
     Add-Type -AssemblyName System.Drawing
     foreach ($size in @(16, 24, 32, 48)) {
         $png = Join-Path $work "icon-$size.png"
@@ -197,6 +315,29 @@ try {
     $image = [Drawing.Image]::FromFile($form)
     try {
         Assert-TrayResult ($process.ExitCode -eq 0 -and $image.Width -gt 500 -and $image.Height -gt 450) 'settings form'
+    } finally { $image.Dispose() }
+    # The settings window fits a 1366x768 screen with a taskbar, and scrolls only vertically on a smaller one.
+    $formType = $assembly.GetType('SettingsForm',$true)
+    $fit = $formType.GetMethod('FitScreen',[Reflection.BindingFlags]'Instance,NonPublic')
+    foreach ($height in @(728,560)) {
+        $window = [Activator]::CreateInstance($formType,[object[]]@($config,[Activator]::CreateInstance($planType),$true))
+        try {
+            $graphics = $window.CreateGraphics()
+            try { $scale = $graphics.DpiX / 96 } finally { $graphics.Dispose() }
+            $fit.Invoke($window,[object[]]@([Drawing.Size]::new([int](1366 * $scale),[int]($height * $scale)))) | Out-Null
+            $window.ShowInTaskbar = $false
+            $window.Opacity = 0
+            $window.Show()
+            $window.PerformLayout()
+            Assert-TrayResult (-not $window.HorizontalScroll.Visible -and
+                $window.VerticalScroll.Visible -eq ($height -lt 728)) "settings window on a $height px screen ($($window.Width)x$($window.Height))"
+        } finally { $window.Dispose() }
+    }
+    $form = Join-Path $work 'autonomy.png'
+    $process = Start-Process $exe -ArgumentList "--autonomy-preview `"$form`"" -PassThru -Wait
+    $image = [Drawing.Image]::FromFile($form)
+    try {
+        Assert-TrayResult ($process.ExitCode -eq 0 -and $image.Width -gt 400 -and $image.Height -gt 150) 'autonomy window'
     } finally { $image.Dispose() }
     $preview = Join-Path $work 'preview.png'
     $process = Start-Process $exe -ArgumentList "--preview `"$preview`"" -PassThru -Wait

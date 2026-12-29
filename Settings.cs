@@ -153,6 +153,96 @@ sealed class Profile
     }
 }
 
+// Optional target time and load sensors. Kept outside profile.dat so older versions can still read it.
+sealed class Autonomy
+{
+    public string Target = "input_datetime.grid_autonomy_target", House = "", Energy = "";
+    public string[] Loads = new string[0];
+    const string FileName = "autonomy.ini";
+    const string Entity = @"^[a-z][a-z0-9_]*\.[a-z0-9_]+\z";
+    const string Clock = "([01][0-9]|2[0-3]):[0-5][0-9]";
+
+    public static string[] ParseLoads(string text)
+    {
+        var ids = new List<string>();
+        foreach (string part in text.Split(new char[] { ',', ';', ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+            if (!ids.Contains(part)) ids.Add(part);
+        return ids.ToArray();
+    }
+
+    public void Validate()
+    {
+        if (Regex.IsMatch(Target, @"^[0-9]:[0-5][0-9]\z")) Target = "0" + Target;
+        if (Target != "" && !Regex.IsMatch(Target, "^" + Clock + @"\z") &&
+            !Regex.IsMatch(Target, @"^(input_datetime|time)\.[a-z0-9_]+\z"))
+            throw new FormatException("Target time must be HH:MM or a time-only input_datetime helper.");
+        if (House != "" && !Regex.IsMatch(House, Entity))
+            throw new FormatException("Enter a valid entity ID for house load.");
+        if (Energy != "" && !Regex.IsMatch(Energy, Entity))
+            throw new FormatException("Enter a valid entity ID for usable energy.");
+        if (Loads.Length > 20) throw new FormatException("List up to 20 noncritical loads.");
+        foreach (string id in Loads)
+            if (!Regex.IsMatch(id, Entity))
+                throw new FormatException("Separate noncritical load entity IDs with commas.");
+    }
+
+    public static Autonomy Load(string folder)
+    {
+        try
+        {
+            var plan = new Autonomy();
+            foreach (string line in File.ReadAllLines(Path.Combine(folder, FileName)))
+            {
+                int sep = line.IndexOf('=');
+                if (sep <= 0) continue;
+                string key = line.Substring(0, sep).Trim(), value = line.Substring(sep + 1).Trim();
+                if (key == "target") plan.Target = value;
+                else if (key == "house") plan.House = value;
+                else if (key == "energy") plan.Energy = value;
+                else if (key == "loads") plan.Loads = ParseLoads(value);
+            }
+            plan.Validate();
+            return plan;
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        catch (FormatException) { }
+        return new Autonomy();
+    }
+
+    public void Save(string folder)
+    {
+        Validate();
+        Directory.CreateDirectory(folder);
+        File.WriteAllLines(Path.Combine(folder, FileName), new string[] {
+            "target=" + Target, "house=" + House, "energy=" + Energy, "loads=" + string.Join(",", Loads)
+        });
+    }
+
+    static string Read(string id)
+    {
+        return id == "" ? "none" : "[states('" + id + "'), state_attr('" + id + "', 'unit_of_measurement'), " +
+            "state_attr('" + id + "', 'friendly_name') or '" + id + "']";
+    }
+
+    // Home Assistant resolves the next occurrence, so its time zone and daylight saving rules apply.
+    public string Query(Profile profile)
+    {
+        profile.Validate();
+        Validate();
+        if (Target == "") throw new FormatException("No target time.");
+        string time = Target.IndexOf(':') > 0 ? "'" + Target + "'" : "states('" + Target + "')";
+        return "{\"template\":\"{% set t = " + time + " %}" +
+            "{% set ok = t | regex_match('^" + Clock + "(:[0-5][0-9])?$') %}" +
+            "{% set d = today_at(t) if ok else none %}" +
+            "{{ {'now': as_timestamp(now()), 'raw': t, " +
+            "'target': as_timestamp(d if d > now() else d + timedelta(days=1)) if ok else none, " +
+            "'runtime': " + Read(profile.Ids[2]) + ", 'battery': " + Read(profile.Ids[4]) + ", " +
+            "'house': " + Read(House) + ", 'energy': " + Read(Energy) + ", " +
+            "'loads': [" + string.Join(", ", Array.ConvertAll(Loads, id => Read(id))) + "]} | to_json }}\"}";
+    }
+}
+
 static class StartupLink
 {
     static readonly string PathName = Path.Combine(
@@ -182,19 +272,23 @@ sealed class SettingsForm : Form
     readonly Profile current;
     readonly TextBox server = new TextBox(), token = new TextBox(), dashboard = new TextBox();
     readonly ComboBox[] sensors = new ComboBox[6];
+    readonly Autonomy currentPlan;
+    readonly ComboBox target = new ComboBox(), house = new ComboBox(), energy = new ComboBox();
+    readonly TextBox loads = new TextBox();
     readonly CheckBox startup = new CheckBox();
     readonly Label message = new Label();
     readonly Button test = new Button(), save = new Button();
     readonly TableLayoutPanel layout = new TableLayoutPanel();
     readonly bool originalStartup;
     public Profile Result;
+    public Autonomy Plan;
     static readonly Color Teal = Color.FromArgb(0, 103, 104);
     static readonly Color Ink = Color.FromArgb(25, 42, 59);
 
     Label Caption(string text, bool heading)
     {
         var label = new Label { Text = text, AutoSize = true, Anchor = AnchorStyles.Left,
-            Margin = new Padding(0, heading ? 12 : 5, 8, 5), ForeColor = heading ? Teal : Ink };
+            Margin = new Padding(0, heading ? 6 : 3, 8, heading ? 2 : 3), ForeColor = heading ? Teal : Ink };
         if (heading) label.Font = new Font(Font, FontStyle.Bold);
         return label;
     }
@@ -204,7 +298,7 @@ sealed class SettingsForm : Form
         int index = layout.RowCount++;
         layout.Controls.Add(Caption(name, false), 0, index);
         input.Dock = DockStyle.Fill;
-        input.Margin = new Padding(0, 3, 0, 3);
+        input.Margin = new Padding(0, 1, 0, 1);
         input.AccessibleName = name;
         layout.Controls.Add(input, 1, index);
     }
@@ -215,9 +309,39 @@ sealed class SettingsForm : Form
         layout.SetColumnSpan(control, 2);
     }
 
-    public SettingsForm(Profile profile, bool preview)
+    void Choice(string name, ComboBox box, string value)
+    {
+        box.Text = value;
+        box.MaxDropDownItems = 10;
+        box.AutoCompleteMode = AutoCompleteMode.SuggestAppend;
+        box.AutoCompleteSource = AutoCompleteSource.ListItems;
+        Row(name, box);
+    }
+
+    static void Fill(ComboBox box, List<string> ids, params string[] prefixes)
+    {
+        string value = box.Text;
+        box.BeginUpdate();
+        box.Items.Clear();
+        box.Items.Add("");
+        foreach (string id in ids)
+            if (Array.Exists(prefixes, prefix => id.StartsWith(prefix, StringComparison.Ordinal))) box.Items.Add(id);
+        box.Text = value;
+        box.EndUpdate();
+    }
+
+    // Scroll vertically on a small screen, with room for the scrollbar so that nothing is cut off at the side.
+    void FitScreen(Size area)
+    {
+        MaximumSize = area;
+        bool scroll = layout.PreferredSize.Height + Height - ClientSize.Height > area.Height;
+        Padding = new Padding(0, 0, scroll ? SystemInformation.VerticalScrollBarWidth : 0, 0);
+    }
+
+    public SettingsForm(Profile profile, Autonomy plan, bool preview)
     {
         current = profile;
+        currentPlan = plan;
         Text = "BatteryTray settings";
         StartPosition = FormStartPosition.CenterScreen;
         Font = new Font("Segoe UI", 9);
@@ -232,8 +356,7 @@ sealed class SettingsForm : Form
         AutoSize = true;
         AutoSizeMode = AutoSizeMode.GrowAndShrink;
         AutoScroll = true;
-        MaximumSize = Screen.PrimaryScreen.WorkingArea.Size;
-        layout.Padding = new Padding(22, 12, 22, 18);
+        layout.Padding = new Padding(22, 8, 22, 12);
         layout.AutoSize = true;
         layout.AutoSizeMode = AutoSizeMode.GrowAndShrink;
         layout.ColumnCount = 2;
@@ -269,15 +392,24 @@ sealed class SettingsForm : Form
                 AutoCompleteMode = AutoCompleteMode.SuggestAppend, AutoCompleteSource = AutoCompleteSource.ListItems };
             Row(names[i], sensors[i]);
         }
+        Wide(Caption("Autonomy target (optional, read-only)", true));
+        Choice("Target time or helper", target, plan.Target);
+        Choice("House load (W, kW)", house, plan.House);
+        Choice("Usable energy (kWh)", energy, plan.Energy);
+        loads.Text = string.Join(", ", plan.Loads);
+        Row("Noncritical loads", loads);
+        var hint = Caption("Power sensors for loads you can switch off yourself, separated by commas.", false);
+        hint.Margin = Padding.Empty;
+        Wide(hint);
         originalStartup = !preview && StartupLink.Enabled;
         startup.Checked = originalStartup;
         startup.Text = "Start BatteryTray when I sign in to Windows";
         startup.AutoSize = true;
-        startup.Margin = new Padding(0, 12, 0, 6);
+        startup.Margin = new Padding(0, 6, 0, 3);
         Wide(startup);
         message.MaximumSize = new Size(px(516), 0);
         message.AutoSize = true;
-        message.Margin = new Padding(0, 5, 0, 12);
+        message.Margin = new Padding(0, 3, 0, 8);
         Report("Test the connection to load entity lists. You can also enter IDs manually.", false);
         Wide(message);
         var buttons = new FlowLayoutPanel { AutoSize = true, Margin = Padding.Empty, WrapContents = false };
@@ -301,6 +433,7 @@ sealed class SettingsForm : Form
         AcceptButton = save;
         CancelButton = cancel;
         Controls.Add(layout);
+        FitScreen(Screen.PrimaryScreen.WorkingArea.Size);
         if (preview) Shown += delegate { server.SelectionLength = 0; };
     }
 
@@ -317,6 +450,14 @@ sealed class SettingsForm : Form
         for (int i = 0; i < sensors.Length; i++) p.Ids[i] = sensors[i].Text.Trim();
         if (complete) p.Validate();
         return p;
+    }
+
+    Autonomy ReadPlan()
+    {
+        var plan = new Autonomy { Target = target.Text.Trim(), House = house.Text.Trim(),
+            Energy = energy.Text.Trim(), Loads = Autonomy.ParseLoads(loads.Text) };
+        plan.Validate();
+        return plan;
     }
 
     async Task Discover()
@@ -357,6 +498,9 @@ sealed class SettingsForm : Form
                     box.Text = value;
                     box.EndUpdate();
                 }
+                Fill(target, ids, "input_datetime.", "time.");
+                Fill(house, ids, "sensor.", "number.", "input_number.");
+                Fill(energy, ids, "sensor.", "number.", "input_number.");
                 Report("Connected. " + ids.Count + " entities available. " +
                     (ids.Contains(sensors[0].Text) && ids.Contains(sensors[1].Text) ?
                     "Both required IDs found." : "Choose both required IDs."), false);
@@ -373,6 +517,7 @@ sealed class SettingsForm : Form
         {
             Profile p = Read(true);
             if (p.Ids[0] == p.Ids[1]) throw new FormatException("Choose two different required sensors.");
+            Autonomy plan = ReadPlan();
             layout.Enabled = false;
             Report("Checking grid and battery readings before saving...", false);
             using (var client = p.Client())
@@ -385,12 +530,18 @@ sealed class SettingsForm : Form
             }
             if (IsDisposed || !Visible) return;
             if (startup.Checked != originalStartup) StartupLink.Set(startup.Checked);
-            try { p.Save(Profile.Folder); }
+            try
+            {
+                plan.Save(Profile.Folder);
+                p.Save(Profile.Folder);
+            }
             catch
             {
+                try { currentPlan.Save(Profile.Folder); } catch { /* Report the original failure. */ }
                 if (startup.Checked != originalStartup) StartupLink.Set(originalStartup);
                 throw;
             }
+            Plan = plan;
             Result = p;
             DialogResult = DialogResult.OK;
         }

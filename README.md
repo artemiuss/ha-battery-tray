@@ -48,7 +48,44 @@ The connection test reads entity IDs from Home Assistant. Verify the units and r
 | power | Battery watts, negative while charging |
 | status | Grid text beginning with On or Off |
 
-The defaults match Battery Forecast. Leave any optional value empty to exclude it. The client reads one Home Assistant template every ten seconds. Two consecutive failed polls clear the display. A stale value still being reported by an integration can look valid. The tooltip uses your Windows clock and is limited to 63 characters.
+The defaults match Battery Forecast. Leave any optional value empty to exclude it. The client reads one Home Assistant template every ten seconds. The optional [autonomy target](#autonomy-target) adds a second one. Two consecutive failed polls clear the display. A stale value still being reported by an integration can look valid. The tooltip uses your Windows clock and is limited to 63 characters.
+
+## Autonomy target
+
+Set a time the battery should last until, for example 08:00, and BatteryTray tells you whether it is likely to and how much load to cut if not. The feature is optional and read-only. It never switches a device.
+
+If Home Assistant has a time-only helper named **input_datetime.grid_autonomy_target**, it is used automatically. Otherwise open **Settings** and choose another time-only helper or type a time such as `08:00`. Clear the field to turn the feature off. The next occurrence of the time is used, in Home Assistant's time zone. The app displays it in Windows local time.
+
+| Setting | Value |
+|---|---|
+| Target time or helper | `HH:MM`, a time-only `input_datetime` helper or a `time` entity |
+| House load | Current house consumption in W or kW |
+| Usable energy | Energy left above the cutoff, in Wh or kWh. Do not use the total battery capacity |
+| Noncritical loads | Up to 20 power sensors in W or kW, separated by commas |
+
+Where the advice appears:
+
+- **Tooltip:** during an outage, a shortfall replaces the end time, for example `≈6h 00m left · cut 200 W for 08:00`. The usual text stays if the advice does not fit.
+- **Menu:** right-click the tray icon to see a summary such as `Until 08:00: cut 200 W`.
+- **Window:** select that menu item for the forecast, the average load limit and suggestions. It updates while open.
+
+With the grid on, the menu and window describe what would happen if the grid failed now.
+
+![Autonomy target window with simulated readings](docs/autonomy.png)
+
+How the numbers are calculated:
+
+- The **runtime** sensor is compared with the time left until the target. Without a usable runtime, usable energy divided by the load is used instead. That estimate ignores conversion losses.
+- During an outage the load is the **battery power** reading, which already accounts for solar. With the grid on it is the house load. Without either, the advice is a percentage.
+- If the house uses noticeably more than the battery supplies during an outage, another source such as solar covers the rest. The advice then limits battery discharge, names the part covered by other sources and shows the cut as a minimum. The tooltip keeps the end time.
+- With usable energy, the limit is that energy spread over the remaining time. Without it, the current load is scaled by the forecast. This is less accurate if your runtime sensor uses average consumption and the current load is unusual.
+- The estimate assumes that the battery keeps discharging at a steady rate. It does not predict solar output or grid charging. Treat it as guidance and leave a margin.
+
+List only loads you are comfortable switching off yourself, and only ones powered by the inverter. Avoid listing both a circuit and a device on it, because their savings would be counted twice. BatteryTray names only loads from your list and never guesses which are critical.
+
+An unavailable reading or unexpected unit gives **no estimate**. A power sensor without a unit is read as watts and a runtime without a unit as hours. Energy must have a unit. The optional readings use a second read-only template request, so a problem with them does not affect the icon. If there is no target or that request fails, BatteryTray tries again after a minute.
+
+These options are stored in **%LOCALAPPDATA%\BatteryTray\autonomy.ini**. The file contains entity IDs and the time, never the token.
 
 ## Build and reproduce the preview
 
@@ -58,6 +95,7 @@ Run these commands in a Windows command prompt in the source folder.
 build.cmd
 BatteryTray.exe --preview preview.png
 BatteryTray.exe --settings-preview settings.png
+BatteryTray.exe --autonomy-preview autonomy.png
 BatteryTray.exe --render off 72 outage.png 32
 ```
 
@@ -67,13 +105,15 @@ To uninstall, exit the app, remove the shortcut and program folder, revoke its t
 
 ## Upgrade and rollback
 
-Version 0.6 only reuses legacy **token.dat** with the original default server. If you use a custom **url.txt**, verify the address and enter your token once in Settings. Saving binds the server and token in the protected profile. Existing **profile.dat** files take precedence. Keep all legacy files private.
+Version 0.7 needs no migration. Older versions ignore **autonomy.ini**, so you can go back without changing your settings.
+
+Since version 0.6, the app only reuses legacy **token.dat** with the original default server. If you use a custom **url.txt**, verify the address and enter your token once in Settings. Saving binds the server and token in the protected profile. Existing **profile.dat** files take precedence. Keep all legacy files private.
 
 Exit BatteryTray. Keep a copy of the old executable and leave `settings.ini` and `url.txt` in place. Compare `Get-FileHash .\BatteryTray.exe -Algorithm SHA256` with the matching line of `SHA256SUMS.txt`. Replace only the executable and reopen the application. Check the grid indicator and tooltip. To revert, exit the app and restore your saved executable.
 
 ## Verification
 
-CI checks encrypted profile replacement, server changes, settings window rendering, settings parsing, tooltip day changes, invalid readings, DPI-sized icons and preview rendering. See [local test instructions](CONTRIBUTING.md) and [private security reporting](SECURITY.md).
+CI checks encrypted profile replacement, server changes, settings window rendering, settings parsing, tooltip day changes, autonomy advice and unit conversion, invalid readings, DPI-sized icons and preview rendering. See [local test instructions](CONTRIBUTING.md) and [private security reporting](SECURITY.md).
 
 ## Home Assistant Power
 
