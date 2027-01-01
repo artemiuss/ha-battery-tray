@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.8.1
+
+- Fix manual and automatic update checks on Windows when .NET Framework defaults to older TLS versions. BatteryTray now uses TLS 1.2 for GitHub requests and leaves Home Assistant connections unchanged.
+- If an older version cannot check for updates, download **BatteryTray.exe** from this release, exit BatteryTray and replace the executable once. Keep your settings files in place.
+
+[Compare with v0.8.0](https://github.com/artemiuss/ha-battery-tray/compare/v0.8.0...v0.8.1)
+
 ## v0.8.0
 
 - During an outage, optionally aim for the scheduled return of power from the Yasno Outages integration instead of the fixed time. Choose its Electricity sensor in **Settings**. The option is off by default.

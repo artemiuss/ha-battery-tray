@@ -100,8 +100,17 @@ try {
     $release = $updates::Parse(($data | ConvertTo-Json -Depth 5))
     $updates::Verify($release,$bytes,$sum)
     Assert-TrayResult ($updates::VersionOf($tag) -eq $version) 'stable version and verified hashes'
+    # PowerShell may already allow TLS 1.2 while the standalone EXE defaults to TLS 1.0.
+    $protocols = [Net.ServicePointManager]::SecurityProtocol
+    $handler = $updates.GetMethod('CreateHandler', $static).Invoke($null, $null)
+    try {
+        Assert-TrayResult (($handler.SslProtocols -band [Security.Authentication.SslProtocols]::Tls12) -eq
+            [Security.Authentication.SslProtocols]::Tls12) 'GitHub updates support TLS 1.2 independently of host defaults'
+        Assert-TrayResult (-not $handler.AllowAutoRedirect -and -not $handler.UseCookies) 'manual GitHub redirects without cookies'
+    } finally { $handler.Dispose() }
     $client = $updates::Client()
     try {
+        Assert-TrayResult ([Net.ServicePointManager]::SecurityProtocol -eq $protocols) 'updater leaves process TLS settings unchanged'
         Assert-TrayResult ($null -eq $client.DefaultRequestHeaders.Authorization) 'no HA credentials in update requests'
     } finally { $client.Dispose() }
     Assert-TrayResult ($updates::Trusted([Uri]'https://release-assets.githubusercontent.com/file') -and

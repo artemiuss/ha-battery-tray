@@ -111,9 +111,20 @@ static class Updates
         return Parse(Encoding.UTF8.GetString(data));
     }
 
+    static HttpClientHandler CreateHandler()
+    {
+        // The standalone Framework build defaults to SSL 3.0 and TLS 1.0.
+        // Limit this override to GitHub without changing Home Assistant connections.
+        return new HttpClientHandler {
+            AllowAutoRedirect = false,
+            UseCookies = false,
+            SslProtocols = System.Security.Authentication.SslProtocols.Tls12
+        };
+    }
+
     public static HttpClient Client()
     {
-        var client = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false });
+        var client = new HttpClient(CreateHandler());
         client.DefaultRequestHeaders.UserAgent.ParseAdd("BatteryTray/" + Current);
         client.Timeout = TimeSpan.FromSeconds(25);
         client.MaxResponseContentBufferSize = 8388608;
