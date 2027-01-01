@@ -1,9 +1,11 @@
 # Changelog
 
-## Unreleased
+## v0.8.3
 
 - Suggest the load to cut when a heavy load leaves only a short runtime. Such a target is no longer called out of reach if reducing the load can cover it.
 - Aim for the earliest occurrence of the target time that is still ahead when the clocks go back. When they go forward, say that a skipped target time does not exist instead of moving it by an hour.
+
+[Compare with v0.8.2](https://github.com/artemiuss/ha-battery-tray/compare/v0.8.2...v0.8.3)
 
 ## v0.8.2
 
