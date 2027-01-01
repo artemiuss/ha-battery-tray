@@ -398,6 +398,14 @@ sealed class Advice
         if (target == null)
         {
             string state = Get(data, "raw") as string ?? "";
+            DateTime day;
+            if (DateTime.TryParseExact(Get(data, "skipped") as string, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out day))
+            {
+                string gap = (state.Length > 5 ? state.Substring(0, 5) : state) + " does not exist on " + day.ToString("d MMM", CultureInfo.InvariantCulture);
+                Advice skipped = Empty(gap + " because the clocks go forward. Choose a different target time until then." + why);
+                skipped.Menu = "Target " + gap;
+                return skipped;
+            }
             return Empty(state == "" || state == "unknown" || state == "unavailable"
                 ? "No target time is available. Create the time-only helper input_datetime.grid_autonomy_target " +
                   "in Home Assistant, or enter a time such as 08:00 in Settings." + why

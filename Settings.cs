@@ -273,6 +273,8 @@ sealed class Autonomy
     }
 
     // Home Assistant resolves the next occurrence, so its time zone and daylight saving rules apply.
+    // fold picks the first or second pass of a repeated hour. The two come in reverse order only for a time that
+    // the clocks skip. Timestamps are compared because local times in the same zone compare without their offsets.
     public string Query(Profile profile)
     {
         profile.Validate();
@@ -281,10 +283,15 @@ sealed class Autonomy
         string time = Target == "" || Target.IndexOf(':') > 0 ? "'" + Target + "'" : "states('" + Target + "')";
         return "{\"template\":\"{% set t = " + time + " %}" +
             "{% set ok = t | regex_match('^" + Clock + "(:[0-5][0-9])?$') %}" +
-            "{% set d = today_at(t) if ok else none %}" +
+            "{% set n = now() %}{% set r = namespace(target=none, skipped=none) %}" +
+            "{% for day in [0, 1] if ok %}{% if r.target is none and r.skipped is none %}" +
+            "{% set d = today_at(t) + timedelta(days=day) %}" +
+            "{% set a = as_timestamp(d.replace(fold=0)) %}{% set b = as_timestamp(d.replace(fold=1)) %}" +
+            "{% if a <= b %}{% set r.target = a if a > as_timestamp(n) else b if b > as_timestamp(n) else none %}" +
+            "{% elif d.replace(tzinfo=none) > n.replace(tzinfo=none) %}{% set r.skipped = d.date() | string %}{% endif %}" +
+            "{% endif %}{% endfor %}" +
             (Schedule == "" ? "" : ReadSchedule(Schedule)) +
-            "{{ {'now': as_timestamp(now()), 'raw': t, " +
-            "'target': as_timestamp(d if d > now() else d + timedelta(days=1)) if ok else none, " +
+            "{{ {'now': as_timestamp(n), 'raw': t, 'target': r.target, 'skipped': r.skipped, " +
             "'runtime': " + Read(profile.Ids[2]) + ", 'battery': " + Read(profile.Ids[4]) + ", " +
             "'house': " + Read(House) + ", 'energy': " + Read(Energy) + ", " +
             (Schedule == "" ? "" : "'schedule': {'state': states('" + Schedule + "'), " +

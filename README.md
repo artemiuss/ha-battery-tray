@@ -56,6 +56,8 @@ Set a time the battery should last until, for example 08:00, and BatteryTray tel
 
 If Home Assistant has a time-only helper named **input_datetime.grid_autonomy_target**, it is used automatically. Otherwise open **Settings** and choose another time-only helper or type a time such as `08:00`. Clear the field to turn the feature off. The next occurrence of the time is used, in Home Assistant's time zone. The app displays it in Windows local time.
 
+When the clocks go back, a time in the repeated hour comes twice and the earliest one still ahead is used. When the clocks go forward, a time in the skipped hour does not exist. During the day before, the menu and window say so and give no advice for it. Choose a different time until the change has passed.
+
 | Setting | Value |
 |---|---|
 | Target time or helper | `HH:MM`, a time-only `input_datetime` helper or a `time` entity |
@@ -144,7 +146,7 @@ Exit BatteryTray. Keep a copy of the old executable and leave `settings.ini` and
 
 ## Verification
 
-CI checks HTTPS client settings, profile replacement and rollback, server changes, settings parsing, grid and battery alerts, failed polls, tooltip length and day changes, autonomy advice, outage schedules, unit conversion, invalid readings, DPI-sized icons and window rendering. See [local test instructions](CONTRIBUTING.md) and [private security reporting](SECURITY.md).
+CI checks HTTPS client settings, profile replacement and rollback, server changes, settings parsing, grid and battery alerts, failed polls, tooltip length and day changes, autonomy advice, target times around clock changes, outage schedules, unit conversion, invalid readings, DPI-sized icons and window rendering. See [local test instructions](CONTRIBUTING.md) and [private security reporting](SECURITY.md).
 
 ## Home Assistant Power
 

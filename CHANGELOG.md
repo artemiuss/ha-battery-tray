@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Suggest the load to cut when a heavy load leaves only a short runtime. Such a target is no longer called out of reach if reducing the load can cover it.
+- Aim for the earliest occurrence of the target time that is still ahead when the clocks go back. When they go forward, say that a skipped target time does not exist instead of moving it by an hour.
 
 ## v0.8.2
 
