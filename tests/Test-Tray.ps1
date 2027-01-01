@@ -366,6 +366,24 @@ try {
     Assert-TrayResult ($a.Menu -eq 'Until 08:00: just enough') 'small margin'
     $a = Get-Advice $false '"runtime":["0","h"],"battery":["500","W"]'
     Assert-TrayResult ($a.Menu -eq 'Until 08:00: out of reach' -and $a.Hint -eq '') 'no impossible watt limit'
+    # A short runtime at a high load says nothing about the target once the load is reduced.
+    $heater = '"runtime":null,"energy":["375","Wh"],"house":["{0}","W"],"battery":["{0}","W"],"loads":[["{1}","W","Heater"]]'
+    $a = Get-Advice $false ($heater -f 3030,3000)
+    Assert-TrayResult ($a.Menu -eq 'Until 08:00: cut 3.0 kW' -and $a.Hint -eq 'cut 3.0 kW for 08:00' -and
+        $a.Detail -match 'below 30 W\. Now 3\.0 kW' -and $a.Detail -match 'switching off: Heater \(3\.0 kW\)\.' -and
+        $a.Detail -notmatch 'Find another') 'a reachable target despite a runtime below 2%'
+    $a = Get-Advice $false ($heater -f 30,0)
+    Assert-TrayResult ($a.Menu -eq 'Until 08:00: on track' -and $a.Detail -match '2h 30m to spare') 'the suggested cut is enough'
+    $a = Get-Advice $true ($heater -f 3030,3000)
+    Assert-TrayResult ($a.Menu -eq 'If the grid fails, until 08:00: cut 3.0 kW') 'the same reduction before an outage'
+    $a = Get-Advice $false '"runtime":["0.1","h"],"battery":["3030","W"]'
+    Assert-TrayResult ($a.Menu -eq 'Until 08:00: cut 3.0 kW') 'a reachable target without an energy sensor'
+    $a = Get-Advice $false '"runtime":["0.01","h"],"energy":["375","Wh"]'
+    Assert-TrayResult ($a.Menu -eq 'Until 08:00: cut load by 99%' -and $a.Detail -match 'average load below 30 W') 'a reachable target without a load reading'
+    foreach ($fields in @(($heater -f 3030,3000).Replace('375','60'),'"runtime":["0.1","h"]','"runtime":["0.1","h"],"battery":["500","W"]')) {
+        $a = Get-Advice $false $fields
+        Assert-TrayResult ($a.Menu -eq 'Until 08:00: out of reach' -and $a.Hint -eq '') "out of reach with $fields"
+    }
     $a = Get-Advice $false '"runtime":["6","h"],"battery":["-300","W"]'
     Assert-TrayResult ($a.Menu -match 'not discharging' -and $a.Hint -eq '') 'no reduction while another source charges'
     $a = Get-Advice $true ('"runtime":["6","h"],"battery":["-3000","W"],"house":["500","W"],' + $loads)

@@ -464,13 +464,15 @@ sealed class Advice
         double share = runtime.Value / needed;
         // Usable energy gives a true average limit. Otherwise scale the current load by the forecast.
         double? budget = energy != null ? energy / needed : drain * share;
-        if (share < 0.02 || budget < 10)
+        // A short runtime at the current load does not rule out the target. Without a limit in watts it is the only sign.
+        if (budget == null ? share < 0.02 : budget < 10)
             return Create(gridOn, lead, tail, "out of reach", Char.ToUpperInvariant(until[0]) + until.Substring(1) + " is out of reach on battery alone",
                 detail + "\nReducing load will extend the runtime but cannot cover the whole period." + note, "");
 
         if (budget == null || drain == null)
         {
-            string percent = Math.Ceiling((1 - share) * 100 - 1e-6).ToString("0", CultureInfo.InvariantCulture) + "%";
+            // Never ask for 100% while some load is still allowed.
+            string percent = Math.Min(99, Math.Ceiling((1 - share) * 100 - 1e-6)).ToString("0", CultureInfo.InvariantCulture) + "%";
             string limit = budget == null ? "" : "\nKeep the average load below " + Power(budget.Value, -1) + ".";
             return Create(gridOn, lead, tail, "cut load by " + percent, "Cut the load by about " + percent + " to last until " + until,
                 detail + limit + Suggest(Get(data, "loads") as IList, null) + note, "cut " + percent);
