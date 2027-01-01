@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Suggest the load to cut when a heavy load leaves only a short runtime. Such a target is no longer called out of reach if reducing the load can cover it.
+
 ## v0.8.2
 
 - Keep grid loss and restoration alerts working immediately after you change the low battery threshold.

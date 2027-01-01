@@ -109,6 +109,7 @@ How the numbers are calculated:
 - During an outage the load is the **battery power** reading, which already accounts for solar. With the grid on it is the house load. Without either, the advice is a percentage.
 - If the house uses noticeably more than the battery supplies during an outage, another source such as solar covers the rest. The advice then limits battery discharge, names the part covered by other sources and shows the cut as a minimum. The tooltip keeps the end time.
 - With usable energy, the limit is that energy spread over the remaining time. Without it, the current load is scaled by the forecast. This is less accurate if your runtime sensor uses average consumption and the current load is unusual.
+- The target is **out of reach** only if that limit is below 10 W. With neither usable energy nor a load reading, it is out of reach if the runtime covers less than 2% of the remaining time.
 - The estimate assumes that the battery keeps discharging at a steady rate. It does not predict solar output or grid charging. Treat it as guidance and leave a margin.
 
 List only loads you are comfortable switching off yourself, and only ones powered by the inverter. Avoid listing both a circuit and a device on it, because their savings would be counted twice. BatteryTray names only loads from your list and never guesses which are critical.
