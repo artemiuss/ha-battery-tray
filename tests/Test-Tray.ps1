@@ -245,12 +245,11 @@ try {
         -not $query.Contains($config.Token)) 'autonomy query without optional sensors or token'
     $sample = [Activator]::CreateInstance($planType)
     $sample.Target = '08:00'
-    $plain = @'
-{% set t = '08:00' %}{% set ok = t | regex_match('^([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9])?$') %}{% set d = today_at(t) if ok else none %}{{ {'now': as_timestamp(now()), 'raw': t, 'target': as_timestamp(d if d > now() else d + timedelta(days=1)) if ok else none, 'runtime': [states('sensor.a'), state_attr('sensor.a', 'unit_of_measurement'), state_attr('sensor.a', 'friendly_name') or 'sensor.a'], 'battery': none, 'house': none, 'energy': none, 'loads': []} | to_json }}
-'@
+    # tests/test_query.py renders the same file in Home Assistant.
+    $plain = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'query.jinja')).TrimEnd()
     $lean = [Activator]::CreateInstance($profile)
     $lean.Ids = [string[]]@('binary_sensor.g','sensor.s','sensor.a','','','')
-    Assert-TrayResult (($sample.Query($lean) | ConvertFrom-Json).template -ceq $plain) 'the request without a schedule is the same as in v0.7.0'
+    Assert-TrayResult (($sample.Query($lean) | ConvertFrom-Json).template -ceq $plain) 'the request without a schedule matches the template tested in Home Assistant'
     $sample.Schedule = 'sensor.demo_electricity'
     $query = ($sample.Query($lean) | ConvertFrom-Json).template
     Assert-TrayResult ($query -ceq $plain.Replace('{{ {', "{% set ns = namespace(s=[]) %}" +
@@ -402,6 +401,11 @@ try {
         $a.Detail -match 'Create the time-only helper') 'missing helper stays quiet'
     $a = $adviceType::Evaluate('{"now":' + $start + ',"raw":"2026-01-16 08:00:00","target":null}', $false)
     Assert-TrayResult (-not $a.HasTarget -and $a.Detail -match 'without a date') 'reject dated helper'
+    foreach ($raw in @('03:45','03:45:00')) {
+        $a = $adviceType::Evaluate('{"now":' + $start + ',"raw":"' + $raw + '","target":null,"skipped":"2026-03-29","runtime":["6","h"]}', $false)
+        Assert-TrayResult (-not $a.HasTarget -and $a.Hint -eq '' -and $a.Menu -ceq 'Target 03:45 does not exist on 29 Mar' -and
+            $a.Detail -match '^03:45 does not exist on 29 Mar because the clocks go forward\. Choose a different target') "explain the skipped time $raw"
+    }
     # The end time must allow for a clock change on the way. Skip zones without one.
     $zone = [TimeZoneInfo]::Local
     $change = 1..365 | ForEach-Object { ([DateTime]'2026-01-01 22:00:00').AddDays($_) } |

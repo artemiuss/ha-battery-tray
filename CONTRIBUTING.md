@@ -13,6 +13,14 @@ On Windows, use Windows PowerShell 5.1 and the .NET Framework compiler. Run from
 
 The test uses a temporary settings folder and never starts the normal polling client.
 
+`tests/query.jinja` is the template that the app sends to Home Assistant. The test above checks that both are the same. On Linux, render it around clock changes with the latest patch of Python 3.14. CI does this for Home Assistant Core 2026.11.3 and 2026.12.3.
+
+```sh
+python3.14 -m venv /tmp/ha-battery-tray-tests
+/tmp/ha-battery-tray-tests/bin/python -m pip install homeassistant==2026.12.3
+TZ=UTC /tmp/ha-battery-tray-tests/bin/python -B tests/test_query.py
+```
+
 ## Pull requests
 
 1. Start a branch from `main` and keep the change focused.
