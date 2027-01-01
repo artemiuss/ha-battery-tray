@@ -72,9 +72,20 @@ sealed class Profile
             throw new FormatException("Battery charge needs a reading between 0 and 100.");
     }
 
+    static HttpClientHandler CreateHandler()
+    {
+        // The standalone .NET Framework executable otherwise offers only SSL 3.0 and TLS 1.0.
+        return new HttpClientHandler {
+            UseProxy = false,
+            AllowAutoRedirect = false,
+            UseCookies = false,
+            SslProtocols = System.Security.Authentication.SslProtocols.Tls12
+        };
+    }
+
     public HttpClient Client()
     {
-        var client = new HttpClient(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false, UseCookies = false });
+        var client = new HttpClient(CreateHandler());
         client.Timeout = TimeSpan.FromSeconds(8);
         client.MaxResponseContentBufferSize = 4 * 1024 * 1024;
         client.DefaultRequestHeaders.Authorization =
@@ -213,13 +224,39 @@ sealed class Autonomy
         return new Autonomy();
     }
 
-    public void Save(string folder)
+    // Keep the exact previous file until the protected profile has also been saved.
+    public void SaveWithProfile(string folder, Profile profile)
     {
         Validate();
         Directory.CreateDirectory(folder);
-        File.WriteAllLines(Path.Combine(folder, FileName), new string[] {
-            "target=" + Target, "schedule=" + Schedule, "house=" + House, "energy=" + Energy, "loads=" + string.Join(",", Loads)
-        });
+        string path = Path.Combine(folder, FileName);
+        string temp = path + "." + Guid.NewGuid().ToString("N");
+        string backup = temp + ".bak";
+        bool replace = File.Exists(path);
+        try
+        {
+            File.WriteAllLines(temp, new string[] {
+                "target=" + Target, "schedule=" + Schedule, "house=" + House, "energy=" + Energy, "loads=" + string.Join(",", Loads)
+            });
+            if (replace) File.Replace(temp, path, backup);
+            else File.Move(temp, path);
+        }
+        finally { if (File.Exists(temp)) File.Delete(temp); }
+
+        try { profile.Save(folder); }
+        catch
+        {
+            if (replace) File.Replace(backup, path, null);
+            else File.Delete(path);
+            throw;
+        }
+        // Both files are committed. A cleanup failure must not roll back the startup option.
+        if (replace)
+        {
+            try { File.Delete(backup); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
     }
 
     static string Read(string id)
@@ -285,7 +322,6 @@ sealed class SettingsForm : Form
     readonly Profile current;
     readonly TextBox server = new TextBox(), token = new TextBox(), dashboard = new TextBox();
     readonly ComboBox[] sensors = new ComboBox[6];
-    readonly Autonomy currentPlan;
     readonly ComboBox target = new ComboBox(), schedule = new ComboBox(), house = new ComboBox(), energy = new ComboBox();
     readonly TextBox loads = new TextBox();
     readonly CheckBox startup = new CheckBox();
@@ -354,7 +390,6 @@ sealed class SettingsForm : Form
     public SettingsForm(Profile profile, Autonomy plan, bool preview)
     {
         current = profile;
-        currentPlan = plan;
         Text = "BatteryTray settings";
         StartPosition = FormStartPosition.CenterScreen;
         Font = new Font("Segoe UI", 9);
@@ -554,12 +589,10 @@ sealed class SettingsForm : Form
             if (startup.Checked != originalStartup) StartupLink.Set(startup.Checked);
             try
             {
-                plan.Save(Profile.Folder);
-                p.Save(Profile.Folder);
+                plan.SaveWithProfile(Profile.Folder, p);
             }
             catch
             {
-                try { currentPlan.Save(Profile.Folder); } catch { /* Report the original failure. */ }
                 if (startup.Checked != originalStartup) StartupLink.Set(originalStartup);
                 throw;
             }

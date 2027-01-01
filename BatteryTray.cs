@@ -27,8 +27,8 @@ using System.Windows.Forms;
 
 [assembly: AssemblyTitle("Inverter Battery Tray")]
 [assembly: AssemblyProduct("Inverter Battery Tray")]
-[assembly: AssemblyVersion("0.8.1.0")]
-[assembly: AssemblyFileVersion("0.8.1.0")]
+[assembly: AssemblyVersion("0.8.2.0")]
+[assembly: AssemblyFileVersion("0.8.2.0")]
 
 static class Native
 {
@@ -105,6 +105,7 @@ sealed class PowerAlerts
     public bool Grid = true;
     public int Threshold = 20;
     string previous;
+    double lastCharge;
     bool low;
 
     public static readonly int[] Choices = { 0, 10, 15, 20, 25, 30, 40, 50 };
@@ -132,7 +133,9 @@ sealed class PowerAlerts
             grid ? "on" : "off", threshold.ToString(CultureInfo.InvariantCulture)
         });
         Grid = grid;
-        if (Threshold != threshold) Reset();
+        // A threshold change is not a profile change. Keep the last grid state and
+        // assess the next crossing relative to the last usable charge reading.
+        if (Threshold != threshold) low = previous != null && threshold > 0 && lastCharge <= threshold;
         Threshold = threshold;
     }
 
@@ -153,6 +156,7 @@ sealed class PowerAlerts
         if (below) low = true;
         else if (charge >= Threshold + 5) low = false;
         previous = grid;
+        lastCharge = charge;
 
         string message = Grid && outage ? "Grid power lost." : Grid && restored ? "Grid power restored." : "";
         if (warn) message += (message == "" ? "" : " ") + "Low battery.";
@@ -207,7 +211,8 @@ sealed class Advice
             case "time:s": factor = 1 / 3600d; break;
             default: return null;
         }
-        return value * factor;
+        double? result = value * factor;
+        return result.HasValue && Double.IsInfinity(result.Value) ? null : result;
     }
 
     // Round reductions up and limits down so the displayed number never promises too much.
@@ -272,7 +277,7 @@ sealed class Advice
         double? slot = Timestamp(current as string);
         string today = rows == null ? null : Sensor(rows, "status_today", "mdi:calendar-today");
         reason = "";
-        if (String.IsNullOrEmpty(electricity) || electricity == "unavailable" || today == null ||
+        if (String.IsNullOrEmpty(electricity) || electricity == "unavailable" || electricity == "unknown" || today == null ||
             (current != null && slot == null))
             reason = "The outage schedule is unavailable. Check the Yasno Outages sensors.";
         else if (today == "emergency_shutdowns") reason = "Emergency shutdowns suspend the outage schedule.";
@@ -301,7 +306,7 @@ sealed class Advice
             reason = "The scheduled outage reaches midnight and tomorrow's schedule is not confirmed.";
         else if (turning && !applies)
             reason = "The outage schedule may still describe yesterday.";
-        else if (KyivDay(end.Value) > day.AddDays(1) || (last != day && !applies))
+        else if (KyivDay(end.Value) > day.AddDays(1) || (last != day && (turning || !applies)))
             reason = "The scheduled outage continues into a day without a confirmed schedule.";
         return reason == "" ? end : null;
     }
@@ -350,16 +355,18 @@ sealed class Advice
         {
             var chosen = new List<KeyValuePair<string, double>>();
             double saved = 0;
-            int single = active.FindLastIndex(item => item.Value >= cut);
+            // Ignore sub-microwatt arithmetic noise when an appliance covers the cut exactly.
+            double required = cut.Value - 1e-6;
+            int single = active.FindLastIndex(item => item.Value >= required);
             if (single >= 0) { chosen.Add(active[single]); saved = active[single].Value; }
             else foreach (var item in active)
             {
-                if (saved >= cut) break;
+                if (saved >= required) break;
                 chosen.Add(item);
                 saved += item.Value;
             }
             text = "\nConsider switching off: " + Names(chosen, 5) + ".";
-            if (saved < cut)
+            if (saved < required)
                 text += "\nThat saves about " + Power(saved, -1) + ". Find another " + Power(cut.Value - saved, 1) + " elsewhere.";
         }
         if (unusable > 0) text += "\nNoncritical loads without a usable watt reading: " + unusable + ".";
@@ -564,6 +571,21 @@ sealed class AdviceForm : Form
     }
 }
 
+// Tolerate one miss, then report the start of this outage until the next successful poll.
+sealed class PollFailures
+{
+    DateTime? first;
+
+    public void Reset() { first = null; }
+
+    public DateTime? Record(DateTime now)
+    {
+        if (first.HasValue) return first;
+        first = now;
+        return null;
+    }
+}
+
 class TrayApp : ApplicationContext
 {
     const int PollMs = 10000;
@@ -577,7 +599,7 @@ class TrayApp : ApplicationContext
     string currentKey = "";
     bool busy, checking, closing;
     DateTime nextCheck = DateTime.MinValue;
-    int failures;
+    readonly PollFailures failures = new PollFailures();
     readonly PowerAlerts alerts = PowerAlerts.Load(Profile.Folder);
     Autonomy autonomy = Autonomy.Load(Profile.Folder);
     Advice advice = Advice.Empty("");
@@ -695,7 +717,7 @@ class TrayApp : ApplicationContext
         http = next.Token.Length == 0 ? null : next.Client();
         if (previous != null) previous.Dispose();
         busy = false;
-        failures = 0;
+        failures.Reset();
         nextAdvice = DateTime.MinValue;
         ClearAdvice();
         Show(IconPainter.Grey, "?", http == null ? "Right-click -> Settings to connect" : "Connecting to Home Assistant...");
@@ -784,14 +806,14 @@ class TrayApp : ApplicationContext
                 if (client != http) return;
                 if (resp.StatusCode == System.Net.HttpStatusCode.Unauthorized)
                 {
-                    failures = 0;
+                    failures.Reset();
                     ClearAdvice();
                     Show(IconPainter.Grey, "?", "Home Assistant rejected the token\nRight-click -> Settings");
                     return;
                 }
                 resp.EnsureSuccessStatusCode();
-                failures = 0;
                 Apply(text);
+                failures.Reset();
             }
             await UpdateAdvice(client);
         }
@@ -799,11 +821,11 @@ class TrayApp : ApplicationContext
         {
             if (client != http) return;
             // One missed poll is tolerated; after two, never keep showing a stale colour.
-            failures++;
-            if (failures >= 2)
+            DateTime? since = failures.Record(DateTime.Now);
+            if (since.HasValue)
             {
                 ClearAdvice();
-                Show(IconPainter.Grey, "?", "Home Assistant unreachable\nsince " + DateTime.Now.AddMilliseconds(-PollMs).ToString("HH:mm"));
+                Show(IconPainter.Grey, "?", "Home Assistant unreachable\nsince " + since.Value.ToString("HH:mm", CultureInfo.InvariantCulture));
             }
         }
         finally { if (client == http) busy = false; }
@@ -851,16 +873,28 @@ class TrayApp : ApplicationContext
         string prefix = grid == "on" ? "On" : "Off";
         string since = status.StartsWith(prefix + " ", StringComparison.Ordinal)
             ? status.Substring(prefix.Length) : "";
-        string tip = (grid == "on" ? "Grid on" : "GRID OFF") + since + " · " + pct + "%";
+        string title = grid == "on" ? "Grid on" : "GRID OFF";
+        string detail = " · " + pct + "%";
         if (grid == "off")
-            return runtimeH == null ? tip : tip + "\n" + RuntimeForecast(utcNow, runtimeH.Value);
-
-        if (pct >= 100) tip += " (full)";
-        if (pct < 100 && toFullMin > 0 && (battW == null || battW < 0))
-            tip += "\n" + (battW.HasValue ? "Charging " + (-battW.Value / 1000).ToString("0.0", CultureInfo.InvariantCulture) + " kW · full in " : "Full in ") + Dur(toFullMin.Value);
-        else if (runtimeH != null)
-            tip += "\nBackup ≈ " + Dur(runtimeH.Value * 60);
-        return tip;
+        {
+            if (runtimeH != null) detail += "\n" + RuntimeForecast(utcNow, runtimeH.Value);
+        }
+        else
+        {
+            if (pct >= 100) detail += " (full)";
+            if (pct < 100 && toFullMin > 0 && (battW == null || battW < 0))
+            {
+                string charging = battW.HasValue ? "Charging " + (-battW.Value / 1000).ToString("0.0", CultureInfo.InvariantCulture) + " kW · full in " : "Full in ";
+                string duration = Dur(toFullMin.Value);
+                if (title.Length + detail.Length + 1 + charging.Length + duration.Length > 63) charging = "Full in ";
+                detail += "\n" + charging + duration;
+            }
+            else if (runtimeH != null) detail += "\nBackup ≈ " + Dur(runtimeH.Value * 60);
+        }
+        // Drop optional status text before it pushes the charge or forecast out of the tooltip.
+        if (title.Length + since.Length + detail.Length > 63 || since.IndexOfAny(new char[] { '\r', '\n' }) >= 0)
+            since = "";
+        return title + since + detail;
     }
 
     public static void Preview(string file)
@@ -891,6 +925,12 @@ class TrayApp : ApplicationContext
         }
     }
 
+    static int DisplayCharge(double charge)
+    {
+        // Reserve the full indicator for an actual 100% reading.
+        return charge == 100 ? 100 : Math.Min(99, (int)Math.Round(charge));
+    }
+
     void Apply(string text)
     {
         string[] p = text.Trim().Split('|');
@@ -905,7 +945,7 @@ class TrayApp : ApplicationContext
             return;
         }
 
-        int pct = (int)Math.Round(soc.Value);
+        int pct = DisplayCharge(soc.Value);
         string label = pct.ToString(CultureInfo.InvariantCulture);
         if (state != grid && autonomy.Schedule != "") nextAdvice = DateTime.MinValue; // A new outage may have a scheduled end.
         grid = state;

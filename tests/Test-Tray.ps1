@@ -22,6 +22,9 @@ try {
         @('off|45|49', '49h 00m', '17 Jan 17:00'),
         @('on|76|12.34|61|-3800|On since 16:25', 'Charging 3.8 kW', 'full in 1h 01m'),
         @('on|81||15', 'Grid on', 'Full in 15m'),
+        @('on|87|2|190|-500|On since 18:45 (planned outage ended)', '87%', 'full in 3h 10m'),
+        @('off|100|17.25|||Off since 06:31 (planned maintenance)', '100%', 'tomorrow 09:15'),
+        @(('off|30||||Off ' + ('x' * 80)), 'GRID OFF', '30%'),
         @('on|100|12.5|0|0', '(full)', '12h 30m'),
         @('off|33|NaN', 'GRID OFF', '33%'),
         @('off|33|-2', 'GRID OFF', '33%'),
@@ -39,6 +42,19 @@ try {
             $value.Length -le 63 -and -not $value.Contains('since 12:00') -and
             ($fields[1] -ne '33' -or -not $value.Contains('left'))) $case[0]
     }
+
+    $displayCharge = $type.GetMethod('DisplayCharge', $static)
+    Assert-TrayResult ($displayCharge.Invoke($null,@(99.5)) -eq 99 -and
+        $displayCharge.Invoke($null,@(99.99)) -eq 99 -and $displayCharge.Invoke($null,@(100.0)) -eq 100) 'only mark a fully charged battery as full'
+    Assert-TrayResult ($displayCharge.Invoke($null,@(20.9)) -eq 21) 'round intermediate charge readings as before'
+
+    $failures = [Activator]::CreateInstance($assembly.GetType('PollFailures',$true))
+    Assert-TrayResult ($null -eq $failures.Record($now)) 'tolerate a single failed poll'
+    Assert-TrayResult ($failures.Record($now.AddSeconds(13)) -eq $now -and
+        $failures.Record($now.AddMinutes(3)) -eq $now) 'keep the first failure time regardless of polling delays'
+    $failures.Reset()
+    Assert-TrayResult ($null -eq $failures.Record($now.AddMinutes(8)) -and
+        $failures.Record($now.AddMinutes(9)) -eq $now.AddMinutes(8)) 'recovery starts a fresh failure window'
 
     $profile = $assembly.GetType('Profile', $true)
     $configure = $profile.GetMethod('Legacy')
@@ -66,6 +82,19 @@ try {
 
     $config.Token = 'fake.demo.test'
     $config.Server = 'https://example.org'
+    $protocols = [Net.ServicePointManager]::SecurityProtocol
+    $handler = $profile.GetMethod('CreateHandler', $static).Invoke($null, $null)
+    try {
+        Assert-TrayResult (($handler.SslProtocols -band [Security.Authentication.SslProtocols]::Tls12) -eq
+            [Security.Authentication.SslProtocols]::Tls12) 'HTTPS Home Assistant supports TLS 1.2 independently of host defaults'
+        Assert-TrayResult (-not $handler.UseProxy -and -not $handler.AllowAutoRedirect -and
+            -not $handler.UseCookies) 'authenticated requests still disable proxies, automatic redirects and cookies'
+    } finally { $handler.Dispose() }
+    $client = $config.Client()
+    try {
+        Assert-TrayResult ([Net.ServicePointManager]::SecurityProtocol -eq $protocols -and
+            $client.DefaultRequestHeaders.Authorization.ToString() -ceq 'Bearer fake.demo.test') 'Home Assistant authentication stays local to its client'
+    } finally { $client.Dispose() }
     $config.Save($work)
     $loaded = $profile::Load($root, $work)
     Assert-TrayResult ($loaded.Token -eq $config.Token -and $loaded.Query() -eq $config.Query() -and
@@ -161,6 +190,20 @@ try {
     $null = $alerts.Observe('on',90)
     Assert-TrayResult ($alerts.Observe('off',30) -match '^Low battery') 'independent low charge alert'
 
+    $alerts.Reset()
+    $null = $alerts.Observe('on',80)
+    $alerts.Save($work,$true,20)
+    Assert-TrayResult ($alerts.Observe('off',79) -match 'Grid power lost') 'changing threshold keeps the grid baseline'
+    $alerts.Save($work,$true,0)
+    Assert-TrayResult ($alerts.Observe('on',25) -match 'restored') 'disabling battery alerts keeps grid restoration'
+    $alerts.Save($work,$true,30)
+    Assert-TrayResult ($alerts.Observe('on',24) -eq '') 'raising threshold above current charge is silent'
+    $alerts.Save($work,$true,20)
+    $null = $alerts.Observe('unknown',0)
+    Assert-TrayResult ($alerts.Observe('on',20) -match 'Low battery') 'first crossing after lowering threshold still warns'
+    $alerts.Save($work,$true,25)
+    Assert-TrayResult ($alerts.Observe('off',19) -match 'lost.*Low battery') 'outage while already low after changing threshold'
+
     $legacy = Join-Path $work 'legacy'
     New-Item -ItemType Directory -Path $legacy | Out-Null
     $fake = [Text.Encoding]::UTF8.GetBytes('demo.legacy.test')
@@ -226,13 +269,36 @@ try {
     $plan.House = 'sensor.house_power'
     $plan.Energy = 'sensor.usable_energy'
     $plan.Loads = $planType::ParseLoads('sensor.heater_power, sensor.lamp_power,sensor.heater_power')
-    $plan.Save($work)
+    $plan.SaveWithProfile($work,$config)
     $plan = $planType::Load($work)
     $query = ($plan.Query($config) | ConvertFrom-Json).template
     Assert-TrayResult ($plan.Target -eq '08:00' -and $plan.Schedule -eq 'sensor.demo_electricity' -and $plan.House -eq 'sensor.house_power' -and
         $plan.Energy -eq 'sensor.usable_energy' -and $plan.Loads.Length -eq 2 -and
         $query.Contains("set t = '08:00'") -and $query.Contains("states('sensor.lamp_power')")) 'autonomy settings round trip'
     Assert-TrayResult ($profile::Load($custom,$work).Query() -eq $config.Query()) 'protected profile stays readable'
+    # Block profile.dat after the plan has been staged. A failed first save must not create defaults.
+    $blocked = Join-Path $work 'blocked'
+    New-Item -ItemType Directory -Path (Join-Path $blocked 'profile.dat') -Force | Out-Null
+    $planPath = Join-Path $blocked 'autonomy.ini'
+    Assert-Rejected { $plan.SaveWithProfile($blocked,$config) } 'reject a blocked first profile save'
+    Assert-TrayResult (-not (Test-Path -LiteralPath $planPath)) 'failed first save leaves autonomy settings absent'
+    [IO.File]::WriteAllText($planPath,"# custom settings`r`ntarget=09:00`r`nextra=value")
+    $oldHash = (Get-FileHash $planPath).Hash
+    Assert-Rejected { $plan.SaveWithProfile($blocked,$config) } 'reject a blocked profile replacement'
+    Assert-TrayResult ((Get-FileHash $planPath).Hash -eq $oldHash -and
+        @(Get-ChildItem $blocked -File).Count -eq 1) 'restore exact previous settings without extra files'
+    $planPath = Join-Path $work 'autonomy.ini'
+    $oldProfileHash = (Get-FileHash (Join-Path $work 'profile.dat')).Hash
+    $lock = [IO.File]::Open($planPath,'Open','Read','None')
+    try {
+        $plan.Target = '09:00'
+        Assert-Rejected { $plan.SaveWithProfile($work,$config) } 'reject a locked autonomy settings file'
+    } finally { $lock.Dispose() }
+    Assert-TrayResult ($planType::Load($work).Target -eq '08:00' -and
+        (Get-FileHash (Join-Path $work 'profile.dat')).Hash -eq $oldProfileHash) 'failed plan save leaves both files untouched'
+    $plan.SaveWithProfile($work,$config)
+    Assert-TrayResult ($planType::Load($work).Target -eq '09:00' -and
+        @(Get-ChildItem $work -File | Where-Object Name -Like 'autonomy.ini.*').Count -eq 0) 'retry replaces settings and cleans up temporary files'
     foreach ($bad in @('24:00','08:60','sensor.target',"input_datetime.x') }}",'tomorrow')) {
         $plan.Target = $bad
         Assert-Rejected { $plan.Validate() } "reject target $bad"
@@ -268,6 +334,18 @@ try {
         $a.Detail -match 'another 60 W' -and $a.Detail -match 'usable watt reading: 2') 'convert units and report uncovered watts'
     $a = Get-Advice $false '"runtime":["6","h"],"battery":["500","W"]'
     Assert-TrayResult ($a.Menu -eq 'Until 08:00: cut 200 W') 'scale current load without an energy sensor'
+    # The exact reduction is 220 W. Binary floating point can produce 220.00000000000006.
+    $exact = '"runtime":["5.6","h"],"battery":["500","W"],"loads":'
+    $a = Get-Advice $false ($exact + '[["220","W","Lamp"],["250","W","Fan"]]')
+    Assert-TrayResult ($a.Detail -match 'switching off: Lamp \(220 W\)\.') 'smallest sufficient appliance at the rounding boundary'
+    $a = Get-Advice $false ($exact + '[["120","W","Lamp"],["100","W","Fan"],["30","W","TV"]]')
+    Assert-TrayResult ($a.Detail -match 'Fan \(100 W\)\.' -and $a.Detail -notmatch 'TV') 'stop when two loads cover the reduction exactly'
+    $a = Get-Advice $false ($exact + '[["220","W","Lamp"]]')
+    Assert-TrayResult ($a.Detail -notmatch 'Find another') 'no suggestion to save another zero watts'
+    $a = Get-Advice $false ($exact + '[["219","W","Lamp"]]')
+    Assert-TrayResult ($a.Detail -match 'Find another 10 W') 'a real one-watt deficit still rounds up'
+    $a = Get-Advice $false '"runtime":["6","h"],"battery":["500","W"],"energy":["1e308","kWh"]'
+    Assert-TrayResult ($a.Menu -eq 'Until 08:00: cut 200 W') 'ignore an energy reading that overflows after conversion'
     $a = Get-Advice $false '"runtime":["6","h"],"battery":["500","W"],"house":["800","W"]'
     Assert-TrayResult ($a.Menu -eq 'Until 08:00: cut at least 200 W' -and $a.Hint -eq '' -and
         $a.Detail -match 'battery discharge below 300 W\. Now 500 W' -and $a.Detail -match 'cover about 300 W now') 'limit the battery while solar helps'
@@ -396,6 +474,7 @@ try {
     Assert-Fixed $noon (Get-Schedule @{status_today='no_outages'}) 'No outage is scheduled now.' 'no outages today'
     Assert-Fixed $noon (Get-Schedule @{status_today='unavailable'}) $off 'status unavailable'
     Assert-Fixed $noon (Get-Schedule @{electricity='unavailable'}) $off 'electricity unavailable'
+    Assert-Fixed $noon (Get-Schedule @{electricity='unknown';next_planned_outage='2026-12-30T11:00:00Z'}) $off 'unknown electricity with an old planned start'
     foreach ($bad in @('null','{}','[]','"text"','5','{"state":"outage","sensors":null}','{"state":"unknown","sensors":[]}',
         '{"state":["outage"],"sensors":[["sensor.x_status_today","schedule_applies",null]]}',
         '{"state":"outage","sensors":[null,"x",[],["sensor.x_status_today"],[1,2,3],{"a":1}]}')) {
@@ -466,6 +545,10 @@ try {
     }
     $late = @{next_connectivity='2026-12-31T21:59:00+00:00';status_tomorrow='schedule_applies'}
     Assert-Scheduled '2026-12-30T22:05:00Z' (Get-Schedule $late) '2026-12-31T21:59:00Z' '23h 54m' '00:05 until one minute before the next midnight'
+    $late = @{next_connectivity='2026-12-31T22:01:00+00:00';status_tomorrow='schedule_applies'}
+    Assert-Fixed '2026-12-30T22:05:00Z' (Get-Schedule $late) $over '00:05 until one minute past the next midnight'
+    Assert-Fixed '2026-12-30T23:10:00Z' (Get-Schedule $late @() '2026-12-31T00:00:00+02:00') $over 'old slot does not confirm a second midnight'
+    Assert-Scheduled '2026-12-30T22:30:00Z' (Get-Schedule $late) '2026-12-31T22:01:00Z' '23h 31m' 'confirmed after midnight rollover'
     Assert-Fixed '2026-10-24T21:05:00Z' (Get-Schedule @{next_connectivity='2026-10-25T22:00:00+00:00';status_tomorrow='schedule_applies'}) $edge '00:05 until the end of a day with 25 hours'
     Assert-Fixed '2026-07-10T21:05:00Z' (Get-Schedule @{next_connectivity='2026-07-10T23:00:00+00:00'}) $stale '00:05 in summer'
     Assert-Fixed '2026-03-29T01:30:00Z' (Get-Schedule @{next_connectivity='2026-03-29T03:00:00+00:00'} @() '2026-03-29T00:00:00+02:00') $stale "yesterday's slot after the clocks go forward"

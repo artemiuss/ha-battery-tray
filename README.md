@@ -30,7 +30,7 @@ To revert, disable automatic installation, exit, move the new EXE aside and rena
 ## Quick start
 
 1. Download **BatteryTray.exe** from the release. Check its SHA-256 against the release checksum. This is an unsigned Windows build for .NET Framework 4.8.
-2. Place the app in a folder only trusted users can write to. Start it and enter your Home Assistant URL. Prefer HTTPS. Plain HTTP exposes credentials on the network.
+2. Place the app in a folder only trusted users can write to. Start it and enter your Home Assistant URL. Use HTTPS with TLS 1.2 when available. Plain HTTP exposes credentials on the network.
 3. Select **Create a token** and create a long-lived access token in a dedicated Home Assistant profile with the minimum access required. Paste it in the settings window.
 4. Select **Test connection** to load the entity lists. Pick a grid entity reporting on/off and a numeric battery percentage. You can also type IDs directly. Leave optional fields blank if you lack a sensor.
 5. Enter the dashboard path (for example '/energy'), optionally enable sign-in startup, then click **Save settings**. Saving requires a successful read of the grid and charge values. Left-click the tray icon to visit the dashboard. Right-click → **Settings** to make changes without restarting.
@@ -48,7 +48,7 @@ The connection test reads entity IDs from Home Assistant. Verify the units and r
 | power | Battery watts, negative while charging |
 | status | Grid text beginning with On or Off |
 
-The defaults match Battery Forecast. Leave any optional value empty to exclude it. The client reads one Home Assistant template every ten seconds. The optional [autonomy target](#autonomy-target) adds a second one. Two consecutive failed polls clear the display. A stale value still being reported by an integration can look valid. The tooltip uses your Windows clock and is limited to 63 characters.
+The defaults match Battery Forecast. Leave any optional value empty to exclude it. The client reads one Home Assistant template every ten seconds. The optional [autonomy target](#autonomy-target) adds a second one. Two consecutive failed polls clear the display and show when the first poll failed. A stale value still being reported by an integration can look valid. The tooltip uses your Windows clock and omits long status text to keep the charge and forecast within 63 characters.
 
 ## Autonomy target
 
@@ -86,7 +86,7 @@ The schedule is used only during an outage that it covers. The fixed time stays 
 - Emergency shutdowns suspend the schedule, or today's schedule is not published yet.
 - The scheduled return time has passed.
 - The outage reaches or passes midnight in Kyiv and the schedule for the next day is not confirmed.
-- Tomorrow's schedule is not confirmed and the sensors may still describe yesterday. This covers the first 30 minutes after midnight in Kyiv, when an outage that lasts until the next midnight is not confirmed either.
+- Tomorrow's schedule is not confirmed and the sensors may still describe yesterday. During the first 30 minutes after midnight in Kyiv, or while the current slot still belongs to yesterday, the app ignores return times at or beyond the next midnight.
 - A schedule sensor is missing or unavailable.
 
 With this option on, you can see which target is in use:
@@ -143,7 +143,7 @@ Exit BatteryTray. Keep a copy of the old executable and leave `settings.ini` and
 
 ## Verification
 
-CI checks encrypted profile replacement, server changes, settings window rendering, settings parsing, tooltip day changes, autonomy advice, outage schedule rules and unit conversion, invalid readings, DPI-sized icons and preview rendering. See [local test instructions](CONTRIBUTING.md) and [private security reporting](SECURITY.md).
+CI checks HTTPS client settings, profile replacement and rollback, server changes, settings parsing, grid and battery alerts, failed polls, tooltip length and day changes, autonomy advice, outage schedules, unit conversion, invalid readings, DPI-sized icons and window rendering. See [local test instructions](CONTRIBUTING.md) and [private security reporting](SECURITY.md).
 
 ## Home Assistant Power
 

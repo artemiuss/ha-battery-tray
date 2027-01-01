@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.8.2
+
+- Keep grid loss and restoration alerts working immediately after you change the low battery threshold.
+- Show the time of the first missed poll throughout a connection failure. Keep the charge and forecast visible even when the grid status is long, and show a full battery only at 100%.
+- Avoid recommending an extra appliance when the listed loads exactly cover the required reduction. Ignore readings that overflow during unit conversion.
+- Fall back to the fixed target when the Electricity sensor is unknown or a stale schedule appears to cover the day after the next midnight.
+- Use TLS 1.2 for HTTPS connections to Home Assistant even when .NET Framework defaults to older protocols.
+- Restore the original autonomy settings if saving the protected profile fails. A failed first save no longer creates a settings file.
+
+[Compare with v0.8.1](https://github.com/artemiuss/ha-battery-tray/compare/v0.8.1...v0.8.2)
+
 ## v0.8.1
 
 - Fix manual and automatic update checks on Windows when .NET Framework defaults to older TLS versions. BatteryTray now uses TLS 1.2 for GitHub requests and leaves Home Assistant connections unchanged.
